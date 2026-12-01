@@ -218,3 +218,28 @@ def test_first_pushers_of_an_innocent_become_suspects():
     assert push["first_accusers"] == ["Player6", "Player9", "Player0"]
     top3 = sorted(a["players"], key=lambda k: -(a["players"][k]["suspicion_score"] or 0))[:3]
     assert set(top3) == {"Player6", "Player9", "Player0"}
+
+
+def test_talking_about_the_seer_is_not_claiming_seer():
+    # Real messages from a test game that the old detector turned into seer claims.
+    msgs = [
+        (7, [], "I'm voting for Player12 today. They were first to push against Player10, who was revealed as the seer."),
+        (13, [], "I'm voting for Player6 today. Their claim as seer raises suspicion."),
+        (2, [], "I'm concerned about Player6's claim as seer."),
+        (4, [], "I'm not the seer, but I checked the votes from yesterday."),
+    ]
+    inf = WerewolfInference()
+    inf.observe(make_state(me=0, observation="Your role: VILLAGER", messages=msgs))
+    assert dict(inf.public_claims) == {}
+
+
+def test_first_person_seer_claims_are_detected():
+    msgs = [
+        (3, [], "I am the seer. Player5 is a wolf."),
+        (8, [], "I checked Player2 last night: villager."),
+        (9, [], "As the seer, I can confirm Player1 is good."),
+        (11, [], "My investigation says Player4 is a villager."),
+    ]
+    inf = WerewolfInference()
+    inf.observe(make_state(me=0, observation="Your role: VILLAGER", messages=msgs))
+    assert {s for s, r in inf.public_claims.items() if "seer" in r} == {3, 8, 9, 11}

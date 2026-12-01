@@ -260,6 +260,7 @@ class LLMAgent:
             choice = _werewolf_message_choice(
                 state, requests_left=budget - self._round_requests, role=role,
                 fellow_wolves=allies, not_yet_messaged=[s for s in allies if s not in self._wolves_messaged],
+                seer_may_reveal=self._seer_may_reveal() if role == "seer" else True,
             )
         else:
             choice = _message_choice(state, requests_left=budget - self._round_requests)
@@ -276,6 +277,14 @@ class LLMAgent:
             to = f"Player{value.recipients[0]}" if value.recipients else "everyone"
             self._log(f"[llm] message to {to}: {value.content}")
         return value
+
+    def _seer_may_reveal(self) -> bool:
+        """Revealing makes the seer the next target. It pays only when the seer has
+        found a wolf, someone else claims seer, or the village is close to losing."""
+        ww = self._werewolf
+        found_wolf = any(r == "werewolf" for s, r in ww.investigations.items() if s in ww.alive)
+        counterclaim = any("seer" in r for s, r in ww.public_claims.items() if s != ww.me and s in ww.alive)
+        return found_wolf or counterclaim or ww.facts()["village_margin"] <= 2
 
     # -- shared ---------------------------------------------------------------------
 
@@ -426,8 +435,7 @@ _ROLE_MESSAGE_RULES = {
     ),
     "seer": (
         "You are the SEER. Revealing makes you the wolves' next target, so reveal when it pays: when you "
-        "have found a wolf, when someone else falsely claims seer, when you are likely to be voted out, or "
-        "when facts.village_margin is 2 or less. When you reveal, give ALL your results at once, e.g. "
+        "have found a wolf, when someone else claims seer, or when facts.village_margin is 2 or less. When you reveal, give ALL your results at once, e.g. "
         "'I am the seer: Player3 is a wolf, Player8 is a villager.' A villager-only result on day 1 is "
         "usually not worth revealing."
     ),
@@ -439,8 +447,16 @@ _ROLE_MESSAGE_RULES = {
 }
 
 
+_SEER_REVEAL = re.compile(
+    r"\b(?:i am|i'm|im)\s+(?:the |a )?seer\b|\bas (?:the )?seer\b|\bseer here\b|\bmy (?:investigation|check|result)s?\b|"
+    r"\bi (?:have )?(?:checked|investigated|inspected)\b|\binvestigation (?:shows|confirms|revealed)\b",
+    re.I,
+)
+
+
 def _werewolf_message_choice(state: GameState, *, requests_left: int, role: str | None,
-                             fellow_wolves: list[int], not_yet_messaged: list[int]) -> Choice:
+                             fellow_wolves: list[int], not_yet_messaged: list[int],
+                             seer_may_reveal: bool = True) -> Choice:
     me = state.raw.get("your_position")
     players = [p["position"] for p in state.raw.get("players") or [] if isinstance(p, dict)
                and isinstance(p.get("position"), int)]
@@ -467,6 +483,12 @@ def _werewolf_message_choice(state: GameState, *, requests_left: int, role: str 
                 f"this message must be PRIVATE: set recipient to fellow wolf seat {not_yet_messaged[0]} and name "
                 "tonight's kill target. Public messages come after your allies know the target"
             )
+        if recipient is None and role == "seer" and not seer_may_reveal and _SEER_REVEAL.search(text):
+            raise InvalidChoice(
+                "this public message reveals that you are the seer, but you have not found a wolf, nobody else "
+                "claims seer and the village is not close to losing: revealing now only makes you the next "
+                "target. Talk like a villager (votes, claims, contradictions) without mentioning your checks"
+            )
         if recipient is None:
             if role == "werewolf" and _WOLF_LEAK.search(text):
                 raise InvalidChoice(
@@ -485,6 +507,12 @@ def _werewolf_message_choice(state: GameState, *, requests_left: int, role: str 
         "speak this round after this one. Other players may be lying. "
         f"{_ROLE_MESSAGE_RULES.get(role or '', '')} {_WEREWOLF_PUBLIC_RULES}"
     )
+    if role == "seer":
+        instructions += (
+            " Revealing is allowed now." if seer_may_reveal else
+            " Do NOT reveal yet: you have no wolf result, nobody else claims seer and the village is not close "
+            "to losing. Do not mention being the seer or your checks; argue from votes and claims like a villager."
+        )
     if role == "werewolf" and not_yet_messaged:
         instructions += (
             f" REQUIRED NOW: you have not yet messaged fellow wolf seat(s) {not_yet_messaged} today. This message "

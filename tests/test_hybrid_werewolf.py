@@ -147,3 +147,36 @@ def test_wolf_cannot_end_discussion_before_messaging_allies():
     st = make_state(me=2, observation=WOLF_OBS, legal=[])
     st.phase = "messaging"
     assert agent.choose_message(st, Ctx()).recipients == [4]
+
+
+SEER_VILLAGER_ONLY = "=== Werewolf ===\nYour role: SEER\nYour investigations: Player8 is villager\n"
+
+
+def test_seer_cannot_reveal_a_villager_only_result_early():
+    reveal = {"decision": "send", "message": "My investigation confirms Player8 is a villager.", "recipient": None}
+    quiet = {"decision": "send", "message": "Player7 accused Player3 with no reason. Why, Player7?", "recipient": None}
+    provider = ScriptedProvider(reveal, quiet)
+    agent = h.LLMAgent(provider, log=lambda *_: None)
+    st = make_state(me=10, observation=SEER_VILLAGER_ONLY, legal=[], day=1)
+    st.phase = "messaging"
+    msg = agent.choose_message(st, Ctx(seat=10))
+    assert msg.content == quiet["message"]
+    assert "Do NOT reveal yet" in provider.prompts[0]["instructions"]
+
+
+def test_seer_may_reveal_once_it_has_found_a_wolf():
+    obs = "=== Werewolf ===\nYour role: SEER\nYour investigations: Player5 is wolf\n"
+    reveal = {"decision": "send", "message": "I am the seer: Player5 is a wolf. Vote Player5.", "recipient": None}
+    agent = h.LLMAgent(ScriptedProvider(reveal), log=lambda *_: None)
+    st = make_state(me=10, observation=obs, legal=[], day=2)
+    st.phase = "messaging"
+    assert agent.choose_message(st, Ctx(seat=10)).content == reveal["message"]
+
+
+def test_seer_may_reveal_against_a_counterclaim():
+    reveal = {"decision": "send", "message": "I am the real seer; Player3 is lying.", "recipient": None}
+    agent = h.LLMAgent(ScriptedProvider(reveal), log=lambda *_: None)
+    st = make_state(me=10, observation=SEER_VILLAGER_ONLY, legal=[], day=2,
+                    messages=[(3, [], "I am the seer. Player10 is a wolf.")])
+    st.phase = "messaging"
+    assert agent.choose_message(st, Ctx(seat=10)).content == reveal["message"]

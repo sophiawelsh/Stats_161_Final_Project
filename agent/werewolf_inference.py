@@ -42,14 +42,26 @@ WEIGHTS = {
     "false_seer_claim": 2.0,         # claimed seer while the real seer is known to be someone else
     # Among the first players to publicly push someone who was then voted out. Everyone piles
     # onto a bandwagon, so who STARTED it says much more than who voted for it.
-    "started_push_on_innocent": 0.9,
-    "started_push_on_wolf": -0.7,
+    # A lead, not proof: in one test game it pointed at all three wolves, in the next the
+    # village voted out an innocent "first accuser". Kept below a voting signal's weight.
+    "started_push_on_innocent": 0.5,
+    "started_push_on_wolf": -0.5,
 }
 FIRST_PUSHERS = 3  # how many of the earliest accusers count as having started a push
 
 _PLAYER_REF = re.compile(r"\b(?:player|seat)\s*#?\s*(\d+)\b", re.I)
-_ROLE_CLAIM = re.compile(r"\b(?:i am|i'm|im|as)\s+(?:a |an |the )?(seer|villager|werewolf|wolf)\b", re.I)
-_SEER_HINT = re.compile(r"\b(?:seer here|i (?:checked|investigated|inspected))\b", re.I)
+# Role claims must be FIRST-PERSON. A bare "as the seer" also matches "Player10, who was revealed
+# as the seer", which in a test game turned ten ordinary messages into ten fake seer claims.
+_ROLE_CLAIM = re.compile(
+    r"\b(?:i am|i'm|im)\s+(?:a |an |the |really (?:a |an |the )?|actually (?:a |an |the )?)?"
+    r"(seer|villager|werewolf|wolf)\b"
+    r"|\bas (?:a |an |the )?(seer|villager),?\s+i\b",
+    re.I,
+)
+_SEER_HINT = re.compile(
+    r"\bseer here\b|\bi (?:have )?(?:checked|investigated|inspected) player\s*\d+|\bmy (?:investigation|check|seer result)s?\b",
+    re.I,
+)
 _SEER_RESULT = re.compile(
     r"\bplayer\s*(\d+)\s+(?:is|was)\s+(?:a |an |the )?(wolf|werewolf|villager|innocent|good|clear)\b", re.I
 )
@@ -255,8 +267,8 @@ class WerewolfInference:
         text = str(getattr(message, "content", "")).replace("’", "'")
         self.messages.append({"day": self.day, "from": sender, "to": recipients or "everyone", "text": text})
 
-        for role in _ROLE_CLAIM.findall(text):
-            self._add(self.claims, self.public_claims, sender, _norm_role(role), public)
+        for match in _ROLE_CLAIM.finditer(text):
+            self._add(self.claims, self.public_claims, sender, _norm_role(match[1] or match[2]), public)
         if _SEER_HINT.search(text):
             self._add(self.claims, self.public_claims, sender, "seer", public)
         for seat, result in _SEER_RESULT.findall(text):
