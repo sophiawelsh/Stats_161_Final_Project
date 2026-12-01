@@ -1,7 +1,7 @@
 from __future__ import annotations
 
 from pathlib import Path
-from examples.werewolf_inference import WerewolfInference
+from agent.werewolf_inference import WerewolfInference
 
 import inspect
 import json
