@@ -81,9 +81,13 @@ _WEREWOLF_PUBLIC_RULES = (
     "Every message must do one of two things: (a) name ONE specific player and give one concrete "
     "reason taken from the votes, deaths or what was said; or (b) ask ONE specific player a direct "
     "question. Never send a generic call to 'discuss', 'share thoughts' or 'coordinate'. Do not repeat "
-    "a point that you or anyone else already made. werewolf_analysis.facts.named_as_suspect_today shows "
-    "who has been accused today: if you agree with the leading suspect, say so, so the vote does not "
-    "split into a tie. If you have nothing new to add, choose 'end'."
+    "a point that you or anyone else already made, and don't pad messages with 'let's avoid a tie'. "
+    "Being quiet or having 'not contributed' is NOT evidence: never accuse or vote for someone for that "
+    "alone. Real evidence is votes, contradictions, claims, seer results, and facts."
+    "first_to_push_each_eliminated_player (who started the push against a player later revealed as "
+    "innocent). facts.named_as_suspect_today shows who has been accused today: back the leading suspect "
+    "only if the reason given for them is real evidence; otherwise name a better suspect and why. "
+    "If you have nothing new to add, choose 'end'."
 )
 
 # Pokémon's clocks: 55 s per battle decision and 90 s at Team Preview
@@ -184,6 +188,10 @@ class LLMAgent:
             # Never vote out (or be offered) a fellow wolf; the server already omits them at night.
             safe = [a for a in actions if _action_seat(a) not in self._werewolf.fellow_wolves]
             actions = safe or actions
+        elif role == "seer" and any((a.label or "").lower().startswith("investigate") for a in actions):
+            # The server allows re-checking a player; it never tells us anything new.
+            fresh = [a for a in actions if _action_seat(a) not in self._werewolf.investigations]
+            actions = fresh or actions
         shown = actions[:]
         self._rng.shuffle(shown)  # no bias toward the lowest seat when the evidence is even
         choice = _discrete_choice(shown)
@@ -438,8 +446,15 @@ def _werewolf_message_choice(state: GameState, *, requests_left: int, role: str 
                and isinstance(p.get("position"), int)]
     recipients = fellow_wolves if role == "werewolf" else sorted(set(players) - {me})
 
+    must_message_ally = role == "werewolf" and bool(not_yet_messaged)
+
     def build(answer: dict):
         if answer.get("decision") == "end":
+            if must_message_ally:
+                raise InvalidChoice(
+                    f"before ending, send a private message to fellow wolf seat {not_yet_messaged[0]} "
+                    "naming tonight's kill target"
+                )
             return TERMINATE_MESSAGING
         if answer.get("decision") != "send":
             raise InvalidChoice(f"decision must be 'send' or 'end', got {answer.get('decision')!r}")
@@ -447,6 +462,11 @@ def _werewolf_message_choice(state: GameState, *, requests_left: int, role: str 
         if not text:
             raise InvalidChoice("a 'send' decision needs a non-empty message")
         recipient = answer.get("recipient")
+        if must_message_ally and recipient not in not_yet_messaged:
+            raise InvalidChoice(
+                f"this message must be PRIVATE: set recipient to fellow wolf seat {not_yet_messaged[0]} and name "
+                "tonight's kill target. Public messages come after your allies know the target"
+            )
         if recipient is None:
             if role == "werewolf" and _WOLF_LEAK.search(text):
                 raise InvalidChoice(
@@ -467,8 +487,8 @@ def _werewolf_message_choice(state: GameState, *, requests_left: int, role: str 
     )
     if role == "werewolf" and not_yet_messaged:
         instructions += (
-            f" You have not yet messaged fellow wolf seat(s) {not_yet_messaged} today: send each of them one "
-            "private message naming tonight's kill target (take it from werewolf_team_analysis."
+            f" REQUIRED NOW: you have not yet messaged fellow wolf seat(s) {not_yet_messaged} today. This message "
+            f"must be private (recipient {not_yet_messaged[0]}) and name tonight's kill target (take it from werewolf_team_analysis."
             "nighttime_target_rankings unless you have a better reason). The most-named target dies and a tie "
             "goes to the LOWEST seat, so all wolves must name the same player."
         )

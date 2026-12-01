@@ -76,7 +76,9 @@ def test_wolf_public_leak_is_rejected_and_rewritten():
     clean = {"decision": "send", "message": "Player7 voted to eliminate a villager yesterday. Why, Player7?", "recipient": None}
     provider = ScriptedProvider(leak, clean)
     agent = h.LLMAgent(provider, log=lambda *_: None)
-    st = make_state(me=2, observation=WOLF_OBS, legal=[])
+    # Both allies are dead, so no private message is required first; only the leak check applies.
+    alive = [i for i in range(N) if i not in (4, 9)]
+    st = make_state(me=2, observation=WOLF_OBS, legal=[], alive=alive)
     st.phase = "messaging"
     msg = agent.choose_message(st, Ctx())
     assert isinstance(msg, SendMessage) and msg.content == clean["message"] and not msg.recipients
@@ -110,3 +112,38 @@ def test_decisions_are_logged_per_game_and_seat(_logs_to_tmp):
     entry = json.loads(lines[0])
     assert entry["role"] == "werewolf" and entry["answer"]["action_id"] == "5"
     assert "werewolf_analysis" in entry["prompt"]
+
+
+SEER_OBS = "=== Werewolf ===\nYour role: SEER\nYour investigations: Player12 is villager, Player8 is villager\n"
+
+
+def test_seer_is_not_offered_players_it_already_checked():
+    legal = [(i, f"Investigate Player{i}") for i in range(N) if i not in (3, 8)]  # 8 is dead
+    provider = ScriptedProvider({"action_id": "12", "reasoning_summary": "x"}, {"action_id": "5", "reasoning_summary": "x"})
+    agent = h.LLMAgent(provider, log=lambda *_: None)
+    alive = [i for i in range(N) if i != 8]
+    result = agent.choose_action(make_state(me=3, observation=SEER_OBS, alive=alive, phase="night_seer", legal=legal), Ctx(3))
+    offered = {a["action_id"] for a in provider.prompts[0]["legal_actions"]}
+    assert "12" not in offered
+    assert result.action.label == "Investigate Player5"
+    assert result.reasoning_summary == "Night action submitted."
+
+
+def test_wolf_must_message_an_ally_privately_before_talking_publicly():
+    public = {"decision": "send", "message": "Player7 voted out a villager. Why, Player7?", "recipient": None}
+    private = {"decision": "send", "message": "Kill Player7 tonight.", "recipient": 9}
+    provider = ScriptedProvider(public, private)
+    agent = h.LLMAgent(provider, log=lambda *_: None)
+    st = make_state(me=2, observation=WOLF_OBS, legal=[])
+    st.phase = "messaging"
+    msg = agent.choose_message(st, Ctx())
+    assert msg.recipients == [9]  # the public message was refused, the retry went to an ally
+
+
+def test_wolf_cannot_end_discussion_before_messaging_allies():
+    end = {"decision": "end", "message": "", "recipient": None}
+    private = {"decision": "send", "message": "Target Player7.", "recipient": 4}
+    agent = h.LLMAgent(ScriptedProvider(end, private), log=lambda *_: None)
+    st = make_state(me=2, observation=WOLF_OBS, legal=[])
+    st.phase = "messaging"
+    assert agent.choose_message(st, Ctx()).recipients == [4]

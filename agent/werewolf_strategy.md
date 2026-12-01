@@ -18,12 +18,15 @@ Goal: help your side win. Wolves win if living wolves equal or outnumber the liv
 
 ## Villagers
 - Track claims, contradictions and voting patterns. Check each claim against revealed deaths. `facts.voted_out_a_revealed_nonwolf` lists who voted to eliminate a player later shown to be innocent; `facts.voted_for_a_revealed_wolf` lists who voted against a real wolf.
-- Don't treat accusations as proof. Vote for the suspect your evidence supports best, and name that target in discussion so others can join. `facts.named_as_suspect_today` shows who has been accused today: joining the leading suspect keeps the vote from splitting into a tie.
+- Don't treat accusations as proof. Vote for the suspect your evidence supports best, and name that target in discussion so others can join.
+- Being quiet or having "not contributed" is NOT evidence. Never accuse or vote for someone for that alone: in test games this reasoning eliminated four villagers in a row while the wolves simply joined in.
+- Bandwagons hide wolves. Wolves rarely vote against the crowd; they start or join pushes on innocent players. `facts.first_to_push_each_eliminated_player` shows who STARTED the push against each player voted out. When that player is revealed as a villager or the seer, the first accusers are your strongest suspects, much stronger than the many who merely voted along.
+- `facts.named_as_suspect_today` shows who has been accused today. Back the leading suspect only when the reason given for them is real evidence (votes, contradictions, claims, seer results, first-to-push); otherwise name a better suspect and say why.
 - There is exactly one real seer. A single seer claim that nobody contests is probably true, so back its wolf result. If two players claim to be the seer, one is almost certainly a wolf: prefer the one whose results match revealed roles, and push to eliminate the other. A player who claims seer after the real seer is dead and revealed is lying. Never vote out an uncontested seer just for "making strong claims".
 - If a player's `suspicion_score` is null, there is no evidence about them yet. Don't invent it ("high suspicion score", "too quiet"). On day 1, use what was actually said today.
 
 ## Seer
-- Each night, check one living player whose role is still unknown. Don't check yourself or a confirmed role. `seer_analysis.investigation_priorities` is ranked for you; on night 1 any unchecked player is fine.
+- Each night, check one living player whose role is still unknown. Players you already checked are removed from your options. `seer_analysis.investigation_priorities` is ranked for you; on night 1 any unchecked player is fine. Good targets: the first accusers of a player who was voted out and revealed innocent.
 - Your results are private. Treat them as strong evidence, and don't repeat a check.
 - Revealing makes you the wolves' next target, so reveal when it pays: you found a wolf, someone else falsely claims seer, you're likely to be voted out next, or `facts.village_margin` is 2 or less. A villager-only result on day 1 is usually not worth revealing.
 - When you reveal, give ALL your results at once ("I am the seer: Player3 is a wolf, Player8 is a villager") and vote for the wolf you found.
@@ -31,7 +34,8 @@ Goal: help your side win. Wolves win if living wolves equal or outnumber the liv
 ## Werewolves
 - **Public face:** your public messages and your votes are seen by everyone. Talk and vote like an honest villager would. Never refer to the wolves as "we" or "us".
 - **Night:** never target a teammate. Prefer the most dangerous village player, such as a claimed or likely seer or someone building a case against the wolves. `werewolf_team_analysis.nighttime_target_rankings` ranks the legal targets.
-- **Coordination:** during the day, send EACH living fellow wolf one private message naming tonight's target (at 14 players you have two). If the wolves disagree, the game kills the lowest seat named, not the better target.
+- **Coordination:** during the day, send EACH living fellow wolf one private message naming tonight's target (at 14 players you have two). Code requires this before your public messages. If the wolves disagree, the game kills the lowest seat named, not the better target.
+- **Don't lead pushes on innocents.** Being the first to accuse a player who is then revealed as a villager marks you (`first_to_push_each_eliminated_player`). Let villagers start the bandwagons; join later, as one of many.
 - **Day:** keep your claims consistent. Don't defend a teammate by name in an obvious way. Vote with the village often enough to look credible, but never help eliminate a fellow wolf (code also prevents it). Fake-claiming seer is high-risk: consider it only when the real seer is about to expose a fellow wolf.
 
 ## Communication

@@ -189,3 +189,32 @@ def test_seer_night_one_ties_are_not_always_lowest_seat():
         a = inf.update(make_state(me=3, observation=obs, day=1, phase="night_seer", legal=legal), Ctx(3))
         firsts.add(a["seer_analysis"]["investigation_priorities"][0]["player"])
     assert len(firsts) > 3
+
+
+def test_targeted_accusation_names_only_the_target():
+    msgs = [(11, [], "I'm voting for Player3 because Player8 has accused them today.")]
+    inf = WerewolfInference()
+    inf.observe(make_state(me=0, observation="Your role: VILLAGER", messages=msgs, day=1))
+    assert inf.public_accusations[11] == {3}
+
+
+def test_first_pushers_of_an_innocent_become_suspects():
+    # Day 1: seats 6, 9, 0 push Player1 first ("silence"), then many pile on. Day 2: Player1 is
+    # voted out and revealed as a villager.
+    day1 = [
+        (6, [], "I'm concerned about Player1's silence today. I'm voting for Player1."),
+        (9, [], "I'm voting for Player1 due to the lack of evidence against them."),
+        (0, [], "I'm leaning towards voting for Player1 based on the lack of any claims."),
+        (5, [], "I'm voting for Player1 today."),
+        (7, [], "I'm voting for Player1 since they are quiet."),
+    ]
+    inf = WerewolfInference()
+    inf.observe(make_state(me=4, observation="Your role: VILLAGER", messages=day1, day=1))
+    alive = [i for i in range(N) if i != 1]
+    votes = [(2, {s: 1 for s in alive if s != 4} | {4: 1}, 1)]
+    a = inf.update(make_state(me=4, observation="Your role: VILLAGER", alive=alive,
+                              dead=[(1, "villager", 2, "vote")], votes=votes, day=3), Ctx(4))
+    push = a["facts"]["first_to_push_each_eliminated_player"]["Player1"]
+    assert push["first_accusers"] == ["Player6", "Player9", "Player0"]
+    top3 = sorted(a["players"], key=lambda k: -(a["players"][k]["suspicion_score"] or 0))[:3]
+    assert set(top3) == {"Player6", "Player9", "Player0"}

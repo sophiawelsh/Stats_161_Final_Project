@@ -40,7 +40,12 @@ WEIGHTS = {
     "defended_known_wolf": 0.7,
     "changed_claim": 0.8,            # claimed two different roles
     "false_seer_claim": 2.0,         # claimed seer while the real seer is known to be someone else
+    # Among the first players to publicly push someone who was then voted out. Everyone piles
+    # onto a bandwagon, so who STARTED it says much more than who voted for it.
+    "started_push_on_innocent": 0.9,
+    "started_push_on_wolf": -0.7,
 }
+FIRST_PUSHERS = 3  # how many of the earliest accusers count as having started a push
 
 _PLAYER_REF = re.compile(r"\b(?:player|seat)\s*#?\s*(\d+)\b", re.I)
 _ROLE_CLAIM = re.compile(r"\b(?:i am|i'm|im|as)\s+(?:a |an |the )?(seer|villager|werewolf|wolf)\b", re.I)
@@ -54,6 +59,17 @@ _DEFEND = re.compile(
 )
 _ACCUSE = re.compile(
     r"\b(?:suspect|suspicious|sus|wolf|werewolf|lying|liar|vote (?:for|out)|eliminate|scum)\b", re.I
+)
+# Phrases that point at ONE specific target ("voting for Player1", "Player6 is suspicious").
+# When a sentence has one, only that player counts as accused, not every player it mentions
+# ("I'm voting for Player3 because Player8 accused them" accuses Player3, not Player8).
+_TARGETED_ACCUSE = re.compile(
+    r"\b(?:vot(?:e|ing)\s+(?:for|against|to eliminate|out)|eliminat(?:e|ing)|suspect(?:ing)?|"
+    r"concerned about|focus(?:ing)?\s+(?:our\s+)?(?:votes?\s+)?on|support(?:ing)?\s+(?:a\s+)?vote\s+(?:for|against)|"
+    r"back(?:ing)?\s+(?:the\s+)?vote\s+against)\s+player\s*(\d+)"
+    r"|\bplayer\s*(\d+)(?:'s)?\s+(?:is|seems|looks|has been|was)\s+(?:very\s+|quite\s+|a bit\s+|being\s+)?"
+    r"(?:suspicious|a wolf|lying|hiding|evasive|sus|silence|quiet)",
+    re.I,
 )
 
 
@@ -127,6 +143,8 @@ class WerewolfInference:
         self.mentions = defaultdict(int)
         # day -> target seat -> seats that publicly named them as a suspect that day
         self.day_accusers: dict = defaultdict(lambda: defaultdict(set))
+        # target seat -> [(day, accuser)] in the order the public accusations arrived (first per accuser)
+        self.accusation_order: dict = defaultdict(list)
 
     # -- ingest ----------------------------------------------------------------
 
@@ -252,13 +270,24 @@ class WerewolfInference:
                 continue
             for seat in seats:
                 self.mentions[seat] += 1
-            if _DEFEND.search(sentence):
+            targeted = {int(a or b) for a, b in _TARGETED_ACCUSE.findall(sentence)} - {sender}
+            if targeted and not _DEFEND.search(sentence):
+                seats = targeted
+                store, public_store = self.accusations, self.public_accusations
+                if public and self.day is not None:
+                    for seat in seats:
+                        self.day_accusers[self.day][seat].add(sender)
+                        if all(s != sender for _, s in self.accusation_order[seat]):
+                            self.accusation_order[seat].append((self.day, sender))
+            elif _DEFEND.search(sentence):
                 store, public_store = self.defenses, self.public_defenses
             elif _ACCUSE.search(sentence):
                 store, public_store = self.accusations, self.public_accusations
                 if public and self.day is not None:
                     for seat in seats:
                         self.day_accusers[self.day][seat].add(sender)
+                        if all(s != sender for _, s in self.accusation_order[seat]):
+                            self.accusation_order[seat].append((self.day, sender))
             else:
                 continue
             for seat in seats:
@@ -351,6 +380,11 @@ class WerewolfInference:
             "voted_out_a_revealed_nonwolf": dict(voted_out_nonwolf),
             "voted_for_a_revealed_wolf": dict(voted_for_wolf),
             "named_as_suspect_today": self._named_today(),
+            "first_to_push_each_eliminated_player": {
+                f"Player{s}": {"revealed_role": v["role"], "voted_out_day": v["day"],
+                               "first_accusers": [f"Player{p}" for p in v["pushers"]]}
+                for s, v in sorted(self._first_pushers().items())
+            },
             "role_claims": {f"Player{s}": sorted(r) for s, r in self.public_claims.items() if r},
             "claimed_seer_results": {
                 f"Player{s}": {f"Player{t}": r for t, r in res.items()}
@@ -363,6 +397,19 @@ class WerewolfInference:
         if self.my_role == "seer":
             facts["your_investigations"] = {f"Player{s}": r for s, r in sorted(self.investigations.items())}
         return facts
+
+    def _first_pushers(self) -> dict[int, dict]:
+        """For each player voted out so far: who first pushed them publicly (up to
+        the day of the vote), and the role that was revealed."""
+        result = {}
+        for seat, info in self.revealed.items():
+            if info.get("cause") != "vote" or not info.get("role"):
+                continue
+            day = info.get("day")
+            pushers = [s for d, s in self.accusation_order.get(seat, []) if d is not None and (day is None or d <= day)]
+            if pushers:
+                result[seat] = {"role": info["role"], "day": day, "pushers": pushers[:FIRST_PUSHERS]}
+        return result
 
     def _named_today(self) -> dict:
         """Living players publicly named as a suspect in today's discussion, most
@@ -411,6 +458,12 @@ class WerewolfInference:
         for target in defenses.get(p, set()):
             if known.get(target) == "werewolf":
                 evidence.append((f"defended_wolf_Player{target}", WEIGHTS["defended_known_wolf"]))
+        for target, push in self._first_pushers().items():  # public record: same for both views
+            if p in push["pushers"]:
+                if push["role"] == "werewolf":
+                    evidence.append((f"started_push_on_wolf_Player{target}", WEIGHTS["started_push_on_wolf"]))
+                else:
+                    evidence.append((f"started_push_on_innocent_Player{target}", WEIGHTS["started_push_on_innocent"]))
         return evidence
 
     def _seer_weight(self, p: int, known: dict[int, str], public: bool) -> float:
