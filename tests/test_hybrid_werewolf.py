@@ -1,0 +1,112 @@
+"""The hybrid agent's Werewolf safeguards: code-level rules around the model's choices."""
+
+import json
+
+import pytest
+
+import agent.hybrid_llm_agent as h
+from altruagent import SendMessage, TERMINATE_MESSAGING
+from test_werewolf_inference import N, make_state
+
+WOLF_OBS = "=== Werewolf ===\nYour role: WOLF\nYour fellow wolves: Player4, Player9\n"
+VOTES = [(i, f"Vote to eliminate Player{i}") for i in range(N) if i != 2] + [(N, "Abstain")]
+
+
+class Ctx:
+    def __init__(self, seat=2):
+        self.seat_position = seat
+        self.game_type = "werewolf"
+        self.session_id = "s-test"
+        self.agent_id = "a"
+        self.tournament_id = None
+
+
+class ScriptedProvider:
+    """Returns the queued answers in order and records every prompt."""
+    model = "fake"
+
+    def __init__(self, *answers):
+        self.answers = list(answers)
+        self.prompts = []
+
+    def complete_structured(self, messages, name, schema, *, timeout=None):
+        self.prompts.append(json.loads(messages[1]["content"]))
+        return self.answers.pop(0)
+
+
+@pytest.fixture(autouse=True)
+def _logs_to_tmp(tmp_path, monkeypatch):
+    monkeypatch.setattr(h, "LOG_DIR", tmp_path / "logs")
+    return tmp_path / "logs"
+
+
+def test_wolf_is_never_offered_a_fellow_wolf_to_vote_for():
+    provider = ScriptedProvider({"action_id": "4", "reasoning_summary": "x"}, {"action_id": "5", "reasoning_summary": "x"})
+    agent = h.LLMAgent(provider, log=lambda *_: None)
+    result = agent.choose_action(make_state(me=2, observation=WOLF_OBS, legal=VOTES), Ctx())
+    offered = {a["action_id"] for a in provider.prompts[0]["legal_actions"]}
+    assert "4" not in offered and "9" not in offered
+    assert result.action.label == "Vote to eliminate Player5"  # "4" was rejected, the retry was used
+
+
+def test_wolf_reasoning_is_not_published():
+    provider = ScriptedProvider({"action_id": "5", "reasoning_summary": "Player4 is my fellow wolf so I vote 5."})
+    agent = h.LLMAgent(provider, log=lambda *_: None)
+    result = agent.choose_action(make_state(me=2, observation=WOLF_OBS, legal=VOTES), Ctx())
+    assert "wolf" not in result.reasoning_summary.lower()
+    assert result.reasoning_summary == "Voted for Player5 based on today's discussion."
+
+
+def test_villager_reasoning_is_published():
+    provider = ScriptedProvider({"action_id": "5", "reasoning_summary": "Player5 voted out a villager."})
+    agent = h.LLMAgent(provider, log=lambda *_: None)
+    result = agent.choose_action(make_state(me=2, observation="Your role: VILLAGER", legal=VOTES), Ctx())
+    assert result.reasoning_summary == "Player5 voted out a villager."
+
+
+def test_fallback_never_abstains_or_picks_a_fellow_wolf():
+    bad = {"action_id": "not-a-seat", "reasoning_summary": ""}
+    agent = h.LLMAgent(ScriptedProvider(bad, bad), log=lambda *_: None)
+    result = agent.choose_action(make_state(me=2, observation=WOLF_OBS, legal=VOTES), Ctx())
+    assert result.action.label not in ("Abstain", "Vote to eliminate Player4", "Vote to eliminate Player9")
+
+
+def test_wolf_public_leak_is_rejected_and_rewritten():
+    leak = {"decision": "send", "message": "Let's stay under the radar and aim for a village player.", "recipient": None}
+    clean = {"decision": "send", "message": "Player7 voted to eliminate a villager yesterday. Why, Player7?", "recipient": None}
+    provider = ScriptedProvider(leak, clean)
+    agent = h.LLMAgent(provider, log=lambda *_: None)
+    st = make_state(me=2, observation=WOLF_OBS, legal=[])
+    st.phase = "messaging"
+    msg = agent.choose_message(st, Ctx())
+    assert isinstance(msg, SendMessage) and msg.content == clean["message"] and not msg.recipients
+
+
+def test_wolf_is_told_to_message_each_fellow_wolf_and_can_do_it_privately():
+    private = {"decision": "send", "message": "Kill Player7 tonight.", "recipient": 4}
+    provider = ScriptedProvider(private)
+    agent = h.LLMAgent(provider, log=lambda *_: None)
+    st = make_state(me=2, observation=WOLF_OBS, legal=[])
+    st.phase = "messaging"
+    msg = agent.choose_message(st, Ctx())
+    assert msg.recipients == [4]
+    assert "[4, 9]" in provider.prompts[0]["instructions"]  # not yet messaged: both allies
+
+
+def test_villager_private_message_to_any_seat_is_allowed_but_not_to_self():
+    provider = ScriptedProvider({"decision": "send", "message": "hi", "recipient": 0},
+                                {"decision": "end", "message": "", "recipient": None})
+    agent = h.LLMAgent(provider, log=lambda *_: None)
+    st = make_state(me=0, observation="Your role: VILLAGER", legal=[])
+    st.phase = "messaging"
+    assert agent.choose_message(st, Ctx(seat=0)) is TERMINATE_MESSAGING  # seat 0 is itself: retried, then ended
+
+
+def test_decisions_are_logged_per_game_and_seat(_logs_to_tmp):
+    provider = ScriptedProvider({"action_id": "5", "reasoning_summary": "x"})
+    agent = h.LLMAgent(provider, log=lambda *_: None)
+    agent.choose_action(make_state(me=2, observation=WOLF_OBS, legal=VOTES), Ctx())
+    lines = (_logs_to_tmp / "werewolf" / "s-test" / "seat2.jsonl").read_text().splitlines()
+    entry = json.loads(lines[0])
+    assert entry["role"] == "werewolf" and entry["answer"]["action_id"] == "5"
+    assert "werewolf_analysis" in entry["prompt"]

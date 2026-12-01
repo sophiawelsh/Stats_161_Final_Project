@@ -1,234 +1,566 @@
-"""Transparent, untrained Werewolf evidence model. Adjust field mappings to server schema."""
+"""Werewolf evidence model for the hybrid agent.
+
+Code computes facts and heuristic scores from the server's record; the LLM
+makes every decision. Everything here is read from the state exactly as
+GameAPI sends it (https://api.altruagent-game.com/skill/werewolf):
+
+- ``observation`` is TEXT, e.g. ``Your role: WOLF``, ``Your fellow wolves:
+  Player4``, ``Your investigations: Player0 is wolf, Player5 is villager``,
+  and public lines such as ``day 2: Player5 was seer (killed at night)``.
+- ``game_state`` holds ``alive``, ``dead`` (``{day, player, role, cause}``)
+  and ``vote_history`` (``{day, votes: {voter: target|"abstain"}, eliminated}``),
+  all keyed by DISPLAY NAME. ``players`` maps each name to its seat.
+- The server's role names are ``wolf``, ``villager`` and ``seer``; this
+  module calls the wolf role ``werewolf`` internally.
+- Messages carry seat numbers (``sender``, ``recipients``).
+
+``observe(state)`` ingests one state (cheap, no model call) and should be
+called on every state the agent sees, so no discussion message is missed.
+``update(state, context)`` observes and returns the analysis for the prompt.
+"""
+
+from __future__ import annotations
+
 import math
+import random
 import re
 from collections import defaultdict
 
-ROLES = ('werewolf', 'villager', 'seer')
-WEIGHTS = {'changed_claim': 0.65, 'voted_known_wolf': -0.8,
-           'voted_known_nonwolf': 0.2, 'defended_known_wolf': 0.7}
+ROLES = ("werewolf", "villager", "seer")
+_ROLE_ALIASES = {"wolf": "werewolf", "werewolf": "werewolf", "villager": "villager", "seer": "seer"}
 
-def seat(value):
-    if isinstance(value, bool):
-        return None
-    if isinstance(value, int):
-        return value
-    match = re.fullmatch(r'(?:player\s*)?(\d+)', str(value), re.I)
+# Heuristic evidence weights (log-odds of being a wolf). Untrained; tune from logs.
+WEIGHTS = {
+    "voted_out_nonwolf": 0.6,        # their vote helped eliminate a revealed villager/seer
+    "voted_known_nonwolf": 0.25,     # voted for someone later revealed as a non-wolf
+    "voted_known_wolf": -0.8,        # voted for someone revealed as a wolf
+    "abstained": 0.15,               # stalling helps the wolves
+    "accused_known_wolf": -0.5,
+    "accused_known_nonwolf": 0.2,
+    "defended_known_wolf": 0.7,
+    "changed_claim": 0.8,            # claimed two different roles
+    "false_seer_claim": 2.0,         # claimed seer while the real seer is known to be someone else
+}
+
+_PLAYER_REF = re.compile(r"\b(?:player|seat)\s*#?\s*(\d+)\b", re.I)
+_ROLE_CLAIM = re.compile(r"\b(?:i am|i'm|im|as)\s+(?:a |an |the )?(seer|villager|werewolf|wolf)\b", re.I)
+_SEER_HINT = re.compile(r"\b(?:seer here|i (?:checked|investigated|inspected))\b", re.I)
+_SEER_RESULT = re.compile(
+    r"\bplayer\s*(\d+)\s+(?:is|was)\s+(?:a |an |the )?(wolf|werewolf|villager|innocent|good|clear)\b", re.I
+)
+_DEFEND = re.compile(
+    r"\b(?:trust|clear(?:ed)?|innocent|not (?:a |the )?(?:wolf|werewolf)|is (?:a )?villager|is good|confirmed good)\b",
+    re.I,
+)
+_ACCUSE = re.compile(
+    r"\b(?:suspect|suspicious|sus|wolf|werewolf|lying|liar|vote (?:for|out)|eliminate|scum)\b", re.I
+)
+
+
+def default_wolf_count(table_size: int) -> int:
+    """The platform's default role mix: 2 wolves up to 11 players, 3 for 12-15,
+    4 for 16 (organizers may override it, so treat it as an assumption)."""
+    if table_size >= 16:
+        return 4
+    if table_size >= 12:
+        return 3
+    return 2
+
+
+def _norm_role(value) -> str | None:
+    return _ROLE_ALIASES.get(str(value or "").strip().lower())
+
+
+def _label_seat(value) -> int | None:
+    """Seat from a ``PlayerN`` label (never from a free-form display name)."""
+    match = re.fullmatch(r"\s*player\s*(\d+)\s*", str(value), re.I)
     return int(match[1]) if match else None
 
 
-def role(value):
-    value = str(value).strip().lower()
-    return value if value in ROLES else None
-
-
-def rows(value):
-    return [x for x in value if isinstance(x, dict)] if isinstance(value, list) else []
+def _logistic_shares(weights: dict[int, float], total: float) -> dict[int, float]:
+    """Spread ``total`` probability mass over players in proportion to their
+    weights, capping each at 0.99 and redistributing the excess."""
+    probs: dict[int, float] = {}
+    remaining = dict(weights)
+    mass = max(0.0, total)
+    while remaining and mass > 1e-9:
+        denom = sum(remaining.values()) or 1.0
+        capped = {p: mass * w / denom for p, w in remaining.items()}
+        over = [p for p, v in capped.items() if v > 0.99]
+        if not over:
+            probs.update(capped)
+            return probs
+        for p in over:
+            probs[p] = 0.99
+            mass -= 0.99
+            del remaining[p]
+    for p in remaining:
+        probs.setdefault(p, 0.0)
+    return probs
 
 
 class WerewolfInference:
-    def __init__(self):
+    def __init__(self, rng: random.Random | None = None) -> None:
+        self._rng = rng or random.Random()
+        self.me: int | None = None
+        self.my_role: str | None = None
+        self.table_size = 0
+        self.seat_by_name: dict[str, int] = {}
+        self.fellow_wolves: set[int] = set()
+        self.investigations: dict[int, str] = {}      # seer's private results
+        self.revealed: dict[int, dict] = {}           # seat -> {role, day, cause}
+        self.alive: set[int] = set()
+        self.day: int | None = None
+        self.sub_phase: str | None = None
+        self.winner: str | None = None
+        self.vote_history: list[dict] = []            # [{day, votes: {seat: seat|"abstain"}, eliminated: seat|None}]
+        self.seen: set[int] = set()
+        self.messages: list[dict] = []                # every message seen, tagged with its day
+        # message-derived signals: (all) and (public = broadcast only)
         self.claims = defaultdict(set)
-        self.accusations = defaultdict(set)
-        self.defenses = defaultdict(set)
-        self.votes = set()
-        self.known = {}
-        self.nonwolves = set()
-        self.seen = set()
-        self.players = set()
-        self.public_known = {}
-        self.investigation_history = {}
         self.public_claims = defaultdict(set)
+        self.accusations = defaultdict(set)
         self.public_accusations = defaultdict(set)
+        self.defenses = defaultdict(set)
         self.public_defenses = defaultdict(set)
-        self.dead = set()
+        self.seer_claim_results: dict[int, dict[int, str]] = defaultdict(dict)
+        self.mentions = defaultdict(int)
+        # day -> target seat -> seats that publicly named them as a suspect that day
+        self.day_accusers: dict = defaultdict(lambda: defaultdict(set))
 
-    def update(self, state, context):
-        raw = state.raw
-        game = raw.get('game_state') or {}
-        obs = getattr(state, 'observation', None)
-        if not isinstance(obs, dict):
-            obs = raw.get('observation') or {}
-        if not isinstance(obs, dict):
-            obs = {}
-        if not isinstance(game, dict):
-            game = {}
-        me = seat(context.seat_position)
-        self.players.update(p for x in rows(raw.get('players'))
-                            if (p := seat(x.get('position'))) is not None)
-        if me is not None:
-            self.players.add(me)
-            if role(obs.get('role')):
-                self.known[me] = role(obs['role'])
-        # Only explicitly revealed deaths and own private observations are trusted.
-        for x in rows(game.get('deaths')):
-            p = seat(x.get('position', x.get('player', x.get('seat'))))
-            r = role(x.get('true_role', x.get('role')))
-            if p is not None:
-                self.dead.add(p)
-                self.players.add(p)
-                if r:
-                    self.known[p] = r
-                    self.public_known[p] = r
-        if self.known.get(me) == 'seer':
-            for x in rows(obs.get('investigations')):
-                p = seat(x.get('position', x.get('target')))
-                r = role(x.get('role'))
-                if p is None:
+    # -- ingest ----------------------------------------------------------------
+
+    def observe(self, state, context=None) -> None:
+        raw = getattr(state, "raw", None) or {}
+        game = raw.get("game_state") if isinstance(raw.get("game_state"), dict) else {}
+        players = [p for p in raw.get("players") or [] if isinstance(p, dict) and isinstance(p.get("position"), int)]
+        if players:
+            self.table_size = max(self.table_size, len(players))
+            for p in players:
+                if p.get("name"):
+                    self.seat_by_name[str(p["name"])] = p["position"]
+        me = raw.get("your_position")
+        if me is None and context is not None:
+            me = getattr(context, "seat_position", None)
+        if isinstance(me, int):
+            self.me = me
+
+        self._parse_observation(str(getattr(state, "observation", "") or raw.get("observation") or ""))
+        self._parse_game_state(game)
+        for message in getattr(state, "new_messages", None) or []:
+            self._ingest_message(message)
+
+    def _seat(self, name) -> int | None:
+        if isinstance(name, bool):
+            return None
+        if isinstance(name, int):
+            return name
+        if name in self.seat_by_name:
+            return self.seat_by_name[name]
+        return _label_seat(name)
+
+    def _parse_observation(self, text: str) -> None:
+        if not text:
+            return
+        match = re.search(r"Your role:\s*([A-Za-z]+)", text)
+        if match and _norm_role(match[1]):
+            self.my_role = _norm_role(match[1])
+        match = re.search(r"Your fellow wolves:\s*([^\n]+)", text)
+        if match:
+            self.fellow_wolves.update(int(n) for n in re.findall(r"Player(\d+)", match[1]))
+        match = re.search(r"Your investigations:\s*([^\n]+)", text)
+        if match:
+            for seat, role in re.findall(r"Player(\d+) is (wolf|villager|seer)", match[1], re.I):
+                self.investigations[int(seat)] = _norm_role(role) or role.lower()
+        # Public record fallback (the structured game_state is preferred when present).
+        for day, seat, role, cause in re.findall(r"day (\d+): Player(\d+) was (\w+) \(([^)]*)\)", text):
+            cause = {"killed at night": "night_kill", "eliminated by vote": "vote"}.get(cause, cause)
+            self.revealed.setdefault(int(seat), {"role": _norm_role(role), "day": int(day), "cause": cause})
+        match = re.search(r"Living:\s*([^\n]*)", text)
+        if match and not self.alive:
+            self.alive = {int(n) for n in re.findall(r"Player(\d+)", match[1])}
+        match = re.search(r"Day (\d+) \| phase (\w+)", text)
+        if match:
+            self.day, self.sub_phase = int(match[1]), match[2]
+        if self.table_size == 0:
+            match = re.search(r"alive \d+/(\d+)", text)
+            if match:
+                self.table_size = int(match[1])
+
+    def _parse_game_state(self, game: dict) -> None:
+        if not game:
+            return
+        if game.get("day") is not None:
+            self.day = game.get("day")
+        self.sub_phase = game.get("phase", self.sub_phase)
+        self.winner = game.get("winner") or self.winner
+        if isinstance(game.get("alive"), list):
+            seats = {s for s in (self._seat(n) for n in game["alive"]) if s is not None}
+            if seats or game["alive"] == []:
+                self.alive = seats
+        for entry in game.get("dead") or []:
+            if not isinstance(entry, dict):
+                continue
+            seat = self._seat(entry.get("player"))
+            if seat is not None:
+                self.revealed[seat] = {
+                    "role": _norm_role(entry.get("role")),
+                    "day": entry.get("day"),
+                    "cause": entry.get("cause"),
+                }
+        history = []
+        for entry in game.get("vote_history") or []:
+            if not isinstance(entry, dict):
+                continue
+            votes = {}
+            for voter, target in (entry.get("votes") or {}).items():
+                v = self._seat(voter)
+                t = "abstain" if str(target).lower() == "abstain" else self._seat(target)
+                if v is not None and t is not None:
+                    votes[v] = t
+            history.append({"day": entry.get("day"), "votes": votes, "eliminated": self._seat(entry.get("eliminated"))})
+        if history:
+            self.vote_history = history
+
+    def _ingest_message(self, message) -> None:
+        index = getattr(message, "index", None)
+        if index is None or index in self.seen or getattr(message, "type", "chat") != "chat":
+            if index is not None:
+                self.seen.add(index)
+            return
+        self.seen.add(index)
+        sender = getattr(message, "sender", None)
+        if not isinstance(sender, int):
+            return
+        recipients = list(getattr(message, "recipients", None) or [])
+        public = not recipients
+        text = str(getattr(message, "content", "")).replace("’", "'")
+        self.messages.append({"day": self.day, "from": sender, "to": recipients or "everyone", "text": text})
+
+        for role in _ROLE_CLAIM.findall(text):
+            self._add(self.claims, self.public_claims, sender, _norm_role(role), public)
+        if _SEER_HINT.search(text):
+            self._add(self.claims, self.public_claims, sender, "seer", public)
+        for seat, result in _SEER_RESULT.findall(text):
+            seat = int(seat)
+            if seat != sender:
+                self.seer_claim_results[sender][seat] = "werewolf" if result.lower() in ("wolf", "werewolf") else "villager"
+
+        for sentence in re.split(r"[.!?;\n]+", text):
+            seats = {int(s) for s in _PLAYER_REF.findall(sentence)} - {sender}
+            if not seats:
+                continue
+            for seat in seats:
+                self.mentions[seat] += 1
+            if _DEFEND.search(sentence):
+                store, public_store = self.defenses, self.public_defenses
+            elif _ACCUSE.search(sentence):
+                store, public_store = self.accusations, self.public_accusations
+                if public and self.day is not None:
+                    for seat in seats:
+                        self.day_accusers[self.day][seat].add(sender)
+            else:
+                continue
+            for seat in seats:
+                self._add(store, public_store, sender, seat, public)
+
+    @staticmethod
+    def _add(store, public_store, key, value, public) -> None:
+        if value is None:
+            return
+        store[key].add(value)
+        if public:
+            public_store[key].add(value)
+
+    # -- facts -------------------------------------------------------------------
+
+    def _known_roles(self, public: bool) -> dict[int, str]:
+        known = {s: info["role"] for s, info in self.revealed.items() if info.get("role")}
+        if public:
+            return known
+        if self.me is not None and self.my_role:
+            known[self.me] = self.my_role
+        if self.my_role == "werewolf":
+            for seat in self.fellow_wolves:
+                known.setdefault(seat, "werewolf")
+        for seat, role in self.investigations.items():
+            known.setdefault(seat, role)
+        return known
+
+    def _wolf_total(self) -> tuple[int, str]:
+        dead_wolves = sum(1 for info in self.revealed.values() if info.get("role") == "werewolf")
+        if self.my_role == "werewolf":
+            return 1 + len(self.fellow_wolves), "known (you are a wolf)"
+        assumed = default_wolf_count(self.table_size or len(self.seat_by_name) or 7)
+        if self.winner is None and dead_wolves >= assumed:
+            assumed = dead_wolves + 1  # the game is still running, so at least one wolf is alive
+        return assumed, "assumed from the default role mix for this table size (organizers may differ)"
+
+    def _no_elimination_streak(self) -> int:
+        resigned_days = {info.get("day") for info in self.revealed.values() if info.get("cause") == "resigned"}
+        streak = 0
+        for entry in sorted(self.vote_history, key=lambda e: e.get("day") or 0):
+            if entry.get("eliminated") is None and entry.get("day") not in resigned_days:
+                streak += 1
+            else:
+                streak = 0
+        return streak
+
+    def facts(self) -> dict:
+        wolves_total, wolf_basis = self._wolf_total()
+        dead_wolves = sorted(s for s, i in self.revealed.items() if i.get("role") == "werewolf")
+        wolves_alive = max(0, wolves_total - len(dead_wolves))
+        alive = sorted(self.alive)
+        village_alive = max(0, len(alive) - wolves_alive)
+        known = self._known_roles(public=True)
+        votes_by_day = {}
+        voted_out_nonwolf, voted_for_wolf = defaultdict(list), defaultdict(list)
+        for entry in self.vote_history:
+            day = entry.get("day")
+            votes_by_day[f"day_{day}"] = {
+                f"Player{v}": ("abstain" if t == "abstain" else f"Player{t}") for v, t in sorted(entry["votes"].items())
+            }
+            for voter, target in entry["votes"].items():
+                if target == "abstain":
                     continue
-                if r or x.get('is_werewolf') is True:
-                    r = r or 'werewolf'
-                    self.known[p] = r
-                    self.investigation_history[p] = r
-                    if r == 'werewolf':
-                        self.nonwolves.discard(p)
-                    else:
-                        self.nonwolves.add(p)
-                elif x.get('is_werewolf') is False:
-                    self.nonwolves.add(p)
-                    self.investigation_history[p] = 'nonwolf'
-        if self.known.get(me) == 'werewolf':
-            for x in obs.get('werewolf_teammates', []) or []:
-                p = seat(x)
-                if p is not None:
-                    self.known[p] = 'werewolf'
-        # Expected vote format: [{day, voter, target}, ...]. Ignore unknown formats.
-        for x in rows(game.get('votes', game.get('past_votes'))):
-            v, t = seat(x.get('voter')), seat(x.get('target'))
-            if v in self.players and t in self.players and v != t and x.get('day') is not None:
-                self.votes.add((str(x['day']), v, t))
-        for msg in state.new_messages:
-            if msg.index in self.seen:
-                continue
-            self.seen.add(msg.index)
-            p = seat(msg.sender)
-            if p not in self.players:
-                continue
-            public = getattr(msg, 'recipients', None) == [] or getattr(msg, 'recipients', None) == ()
-            text = str(msg.content).lower().replace('’', "'")
-            # Conservative patterns; claims are NOT confirmed facts.
-            for r in re.findall(r"\b(?:i am|i'm) (?:a |the )?(werewolf|villager|seer)\b", text):
-                self.claims[p].add(r)
-                if public:
-                    self.public_claims[p].add(r)
-            for pattern, store in [(r'\bi suspect player\s*(\d+)\b', self.accusations),
-                                   (r'\bi trust player\s*(\d+)\b', self.defenses)]:
-                for target in re.findall(pattern, text):
-                    if int(target) in self.players and int(target) != p:
-                        store[p].add(int(target))
-                        if public:
-                            (self.public_accusations if store is self.accusations else self.public_defenses)[p].add(int(target))
-        analysis = self.report(me)
-        analysis['your_role'] = self.known.get(me)
-        analysis['public_perspective'] = self.report(me, public=True)['players']
-        if self.known.get(me) == 'seer':
-            analysis['seer_analysis'] = {
-                'private_investigation_results': self.investigation_history.copy(),
-                'investigation_priorities': self.investigation_priorities(analysis['players'], self.targets(state, 'investigate', me))}
-        elif self.known.get(me) == 'werewolf':
-            analysis['werewolf_team_analysis'] = {
-                'known_teammates': sorted(p for p,r in self.known.items() if r == 'werewolf' and p != me),
-                'nighttime_target_rankings': self.threat_scores(me, self.targets(state, 'kill', me), analysis['players'])}
-        return analysis
+                role = known.get(target)
+                if role == "werewolf":
+                    voted_for_wolf[f"Player{target}"].append(f"Player{voter}")
+                elif role in ("villager", "seer") and entry.get("eliminated") == target:
+                    voted_out_nonwolf[f"Player{target}"].append(f"Player{voter}")
+        facts = {
+            "table_size": self.table_size,
+            "your_seat": self.me,
+            "your_role": self.my_role,
+            "day": self.day,
+            "sub_phase": self.sub_phase,
+            "alive": [f"Player{s}" for s in alive],
+            "dead": [
+                {"player": f"Player{s}", "role": i.get("role"), "day": i.get("day"), "cause": i.get("cause")}
+                for s, i in sorted(self.revealed.items(), key=lambda kv: (kv[1].get("day") or 0, kv[0]))
+            ],
+            "wolves_total": wolves_total,
+            "wolves_total_basis": wolf_basis,
+            "wolves_dead": [f"Player{s}" for s in dead_wolves],
+            "wolves_alive": wolves_alive,
+            "village_alive": village_alive,
+            "wolves_win_when": "living wolves >= living non-wolves, or 3 days in a row with no elimination",
+            "village_margin": village_alive - wolves_alive,  # wolves win at 0; each night kill lowers it by 1
+            "days_in_a_row_without_elimination": self._no_elimination_streak(),
+            "votes_by_day": votes_by_day,
+            "voted_out_a_revealed_nonwolf": dict(voted_out_nonwolf),
+            "voted_for_a_revealed_wolf": dict(voted_for_wolf),
+            "named_as_suspect_today": self._named_today(),
+            "role_claims": {f"Player{s}": sorted(r) for s, r in self.public_claims.items() if r},
+            "claimed_seer_results": {
+                f"Player{s}": {f"Player{t}": r for t, r in res.items()}
+                for s, res in self.seer_claim_results.items()
+                if "seer" in self.claims.get(s, set())
+            },
+        }
+        if self.my_role == "werewolf":
+            facts["fellow_wolves"] = [f"Player{s}" for s in sorted(self.fellow_wolves)]
+        if self.my_role == "seer":
+            facts["your_investigations"] = {f"Player{s}": r for s, r in sorted(self.investigations.items())}
+        return facts
 
-    def report(self, me, public=False):
-        known = self.public_known if public else self.known
-        nonwolves = set() if public else self.nonwolves
+    def _named_today(self) -> dict:
+        """Living players publicly named as a suspect in today's discussion, most
+        accusers first: {PlayerN: [accusers]}. Votes that follow the leader
+        don't split into a tie (a tie eliminates nobody)."""
+        today = self.day_accusers.get(self.day, {}) if self.day is not None else {}
+        ranked = sorted(
+            ((t, a) for t, a in today.items() if t in self.alive and a),
+            key=lambda kv: (-len(kv[1]), kv[0]),
+        )
+        return {f"Player{t}": [f"Player{s}" for s in sorted(a)] for t, a in ranked}
+
+    # -- scoring ------------------------------------------------------------------
+
+    def _evidence(self, p: int, known: dict[int, str], public: bool) -> list[tuple[str, float]]:
         claims = self.public_claims if public else self.claims
         accusations = self.public_accusations if public else self.accusations
         defenses = self.public_defenses if public else self.defenses
-        result = {}
-        for p in sorted(self.players):
-            if p == me and not public:
+        evidence = []
+        if len(claims.get(p, set())) > 1:
+            evidence.append(("changed_claim", WEIGHTS["changed_claim"]))
+        if "seer" in claims.get(p, set()):
+            real_seer = next((s for s, r in known.items() if r == "seer"), None)
+            if real_seer is not None and real_seer != p:
+                evidence.append(("false_seer_claim", WEIGHTS["false_seer_claim"]))
+        for entry in self.vote_history:
+            target = entry["votes"].get(p)
+            day = entry.get("day")
+            if target is None:
                 continue
-            evidence = []
-            if len(claims[p]) > 1:
-                evidence.append(('changed_claim', WEIGHTS['changed_claim']))
-            for day, voter, target in sorted(self.votes):
-                if voter != p:
-                    continue
-                r = known.get(target)
-                if r == 'werewolf':
-                    evidence.append((f'voted_known_wolf_day_{day}', WEIGHTS['voted_known_wolf']))
-                elif r in ('seer', 'villager') or target in nonwolves:
-                    evidence.append((f'voted_known_nonwolf_day_{day}', WEIGHTS['voted_known_nonwolf']))
-            for target in sorted(defenses[p]):
-                if known.get(target) == 'werewolf':
-                    evidence.append((f'defended_known_wolf_{target}', WEIGHTS['defended_known_wolf']))
-            score = max(-3, min(3, sum(w for _, w in evidence)))
-            # Illustrative priors, not learned or calibrated. No assumed role counts.
-            logits = {'werewolf': math.log(.25) + score,
-                      'villager': math.log(.60), 'seer': math.log(.15) + self.seer_evidence(p, known, nonwolves, claims, accusations)}
-            if p in nonwolves:
-                logits['werewolf'] = -math.inf
+            if target == "abstain":
+                evidence.append((f"abstained_day_{day}", WEIGHTS["abstained"]))
+                continue
+            role = known.get(target)
+            if role == "werewolf":
+                evidence.append((f"voted_wolf_Player{target}_day_{day}", WEIGHTS["voted_known_wolf"]))
+            elif role in ("villager", "seer"):
+                key = "voted_out_nonwolf" if entry.get("eliminated") == target else "voted_known_nonwolf"
+                evidence.append((f"{key}_Player{target}_day_{day}", WEIGHTS[key]))
+        for target in accusations.get(p, set()):
+            role = known.get(target)
+            if role == "werewolf":
+                evidence.append((f"accused_wolf_Player{target}", WEIGHTS["accused_known_wolf"]))
+            elif role in ("villager", "seer"):
+                evidence.append((f"accused_nonwolf_Player{target}", WEIGHTS["accused_known_nonwolf"]))
+        for target in defenses.get(p, set()):
+            if known.get(target) == "werewolf":
+                evidence.append((f"defended_wolf_Player{target}", WEIGHTS["defended_known_wolf"]))
+        return evidence
+
+    def _seer_weight(self, p: int, known: dict[int, str], public: bool) -> float:
+        claims = self.public_claims if public else self.claims
+        accusations = self.public_accusations if public else self.accusations
+        correct = sum(known.get(t) == "werewolf" for t in accusations.get(p, set()))
+        wrong = sum(known.get(t) in ("villager", "seer") for t in accusations.get(p, set()))
+        score = 1.0 * ("seer" in claims.get(p, set())) + 1.2 * correct - 0.8 * wrong
+        return math.exp(max(-3.0, min(3.0, score)))
+
+    def report(self, public: bool = False) -> dict:
+        known = self._known_roles(public)
+        wolves_total, _ = self._wolf_total()
+        players = sorted(set(self.seat_by_name.values()) | self.alive | set(self.revealed))
+        candidates = [p for p in players if p in self.alive and p not in known and (public or p != self.me)]
+        known_alive_wolves = sum(1 for p in players if p in self.alive and known.get(p) == "werewolf")
+        dead_wolves = sum(1 for i in self.revealed.values() if i.get("role") == "werewolf")
+        unaccounted_wolves = max(0, wolves_total - dead_wolves - known_alive_wolves)
+
+        evidence = {p: self._evidence(p, known, public) for p in players}
+        scores = {p: max(-3.0, min(3.0, sum(w for _, w in evidence[p]))) for p in players}
+        wolf_p = _logistic_shares({p: math.exp(scores[p]) for p in candidates}, unaccounted_wolves)
+
+        seer_known = any(r == "seer" for r in known.values())
+        seer_weights = {p: (1 - wolf_p.get(p, 0)) * self._seer_weight(p, known, public) for p in candidates}
+        seer_total = sum(seer_weights.values()) or 1.0
+
+        result = {}
+        for p in players:
+            if p == self.me and not public:
+                continue
             if p in known:
                 probs = {r: float(r == known[p]) for r in ROLES}
+            elif p not in self.alive:
+                probs = {r: 0.0 for r in ROLES}
             else:
-                weights = {r: math.exp(v) for r, v in logits.items()}
-                total = sum(weights.values())
-                probs = {r: w / total for r, w in weights.items()}
-            result[str(p)] = {'suspicion_score': round(100 * probs['werewolf'], 1),
-                              'role_estimates': {r: round(v, 4) for r, v in probs.items()},
-                              'possible_roles': [r for r, v in probs.items() if v > 0],
-                              'confirmed_role': known.get(p),
-                              'claims': sorted(claims[p]),
-                              'accuses': sorted(accusations[p]),
-                              'defends': sorted(defenses[p]),
-                              'evidence': evidence}
-        return {'warning': 'Heuristic estimates, not calibrated probabilities. Claims may be false. '
-                'No joint role-count constraint. Missing fields mean missing evidence. '
-                'Use your role and legal actions; do not automatically target highest suspicion.',
-                'players': result}
+                pw = wolf_p.get(p, 0.0)
+                ps = 0.0 if seer_known else (1 - pw) * seer_weights[p] / seer_total
+                ps = min(ps, 1 - pw)
+                probs = {"werewolf": pw, "seer": ps, "villager": max(0.0, 1 - pw - ps)}
+            no_evidence = p not in known and p in self.alive and not evidence[p]
+            result[f"Player{p}"] = {
+                "alive": p in self.alive,
+                "confirmed_role": known.get(p),
+                # No number without evidence: a bare baseline invites made-up reasons.
+                "suspicion_score": None if no_evidence else round(100 * probs["werewolf"], 1),
+                **({"note": "no evidence yet; role_estimates is only the baseline from the wolf count"}
+                   if no_evidence else {}),
+                "role_estimates": {r: round(v, 3) for r, v in probs.items()},
+                "claims": sorted((self.public_claims if public else self.claims).get(p, set())),
+                "accuses": [f"Player{t}" for t in sorted((self.public_accusations if public else self.accusations).get(p, set()))],
+                "defends": [f"Player{t}" for t in sorted((self.public_defenses if public else self.defenses).get(p, set()))],
+                "evidence": [name for name, _ in evidence[p]],
+            }
+        return result
 
-    @staticmethod
-    def seer_evidence(p, known, nonwolves, claims, accusations):
-        correct = sum(known.get(t) == 'werewolf' for t in accusations[p])
-        incorrect = sum(known.get(t) in ('villager','seer') or t in nonwolves for t in accusations[p])
-        return max(-3, min(3, .8 * ('seer' in claims[p]) + 1.2 * correct - .8 * incorrect))
+    def _targets(self, state, verb: str) -> set[int]:
+        found = set()
+        for action in getattr(state, "legal_actions", None) or []:
+            label = str(getattr(action, "label", "") or "")
+            if label.lower().startswith(verb):
+                seat = _label_seat(label.split()[-1])
+                if seat is not None and seat != self.me:
+                    found.add(seat)
+        return found
 
-    def targets(self, state, verb, me):
-        return {p for a in state.legal_actions
-                if str(a.label).lower().startswith(verb)
-                and (p := seat(a.action_id)) in self.players
-                and p != me and p not in self.dead}
-
-    def connectivity(self, p):
-        connections = set(self.accusations[p]) | set(self.defenses[p])
-        for store in (self.accusations, self.defenses):
-            connections.update(sender for sender, targets in store.items() if p in targets)
-        for _, voter, target in self.votes:
-            if voter == p: connections.add(target)
-            if target == p: connections.add(voter)
-        return len(connections - {p}) / max(len(self.players)-1, 1)
-
-    def investigation_priorities(self, profiles, targets):
+    def investigation_priorities(self, profiles: dict, targets: set[int]) -> list[dict]:
         result = []
         for p in sorted(targets):
-            if p in self.known or p in self.nonwolves or p in self.investigation_history:
+            if p in self.investigations:
                 continue
-            q = profiles[str(p)]['role_estimates']['werewolf']
-            h = -q*math.log2(q)-(1-q)*math.log2(1-q) if 0 < q < 1 else 0
-            c = self.connectivity(p)
-            result.append(dict(player=p, werewolf_probability=q, information_gain=round(h,4), social_connectivity=round(c,4), investigation_priority=round(.35*q+.45*h+.20*c,4)))
-        return sorted(result, key=lambda x: -x['investigation_priority'])
+            q = profiles.get(f"Player{p}", {}).get("role_estimates", {}).get("werewolf", 0.0)
+            h = -q * math.log2(q) - (1 - q) * math.log2(1 - q) if 0 < q < 1 else 0.0
+            c = min(1.0, self.mentions.get(p, 0) / max(len(self.messages), 1) * 3)
+            result.append({
+                "player": f"Player{p}", "werewolf_probability": q, "information_gain": round(h, 3),
+                "talked_about": round(c, 3), "investigation_priority": round(0.35 * q + 0.45 * h + 0.20 * c, 3),
+            })
+        # Ties (e.g. night 1, when nobody has evidence) are broken at random, so the
+        # seer's first check is not predictably the lowest seat.
+        tiebreak = {r["player"]: self._rng.random() for r in result}
+        return sorted(result, key=lambda x: (-x["investigation_priority"], tiebreak[x["player"]]))
 
-    def threat_scores(self, me, targets, profiles):
-        wolves = {p for p,r in self.known.items() if r == 'werewolf'} | {me}
+    def threat_scores(self, targets: set[int], public_profiles: dict) -> list[dict]:
+        wolves = (self.fellow_wolves | {self.me}) if self.me is not None else set(self.fellow_wolves)
         result = []
         for p in sorted(targets - wolves):
-            correct = self.accusations[p] & wolves
-            incorrect = {t for t in self.accusations[p] if self.known.get(t) in ('villager','seer') or t in self.nonwolves} - wolves
-            votes = [t for _,v,t in self.votes if v == p]
-            a = len(correct)/max(len(wolves),1)
-            v = sum(t in wolves for t in votes)/max(len(votes),1)
-            # Conditional on target being nonwolf; does not assert full roster knowledge.
-            probs = profiles[str(p)]['role_estimates']
-            q = probs['seer']/max(probs['seer']+probs['villager'],1e-12)
-            supporters = {s for s,ts in self.public_defenses.items() if p in ts and s not in wolves and s != p and s not in self.dead}
-            accusers = {s for s,ts in self.public_accusations.items() if p in ts and s != p and s not in self.dead}
-            n = max(len(self.players-self.dead)-1,1)
-            c = min(1,len(supporters)/n)
-            d = (len(correct)+1)/(len(correct)+len(incorrect)+2)
-            l = 1-min(1,len(accusers)/n)
-            score = 100*(.30*q+.20*a+.20*v+.15*c+.10*d+.05*l)
-            result.append(dict(player=p, threat_score=round(score,2), seer_probability_given_nonwolf=round(q,4), accusation_score=round(a,4), voting_score=round(v,4), social_influence=round(c,4), analytical_accuracy=round(d,4), daytime_survival_proxy=round(l,4), accused_wolves=sorted(correct)))
-        return sorted(result,key=lambda x:-x['threat_score'])
+            accused_wolves = self.accusations.get(p, set()) & wolves
+            votes = [e["votes"].get(p) for e in self.vote_history if e["votes"].get(p) not in (None, "abstain")]
+            vote_share = sum(t in wolves for t in votes) / max(len(votes), 1)
+            seer_p = public_profiles.get(f"Player{p}", {}).get("role_estimates", {}).get("seer", 0.0)
+            claimed_seer = "seer" in self.claims.get(p, set())
+            influence = min(1.0, self.mentions.get(p, 0) / max(len(self.messages), 1) * 3)
+            suspected_by_town = public_profiles.get(f"Player{p}", {}).get("role_estimates", {}).get("werewolf", 0.0)
+            score = 100 * (
+                0.30 * min(1.0, seer_p * 3 + claimed_seer)
+                + 0.25 * min(1.0, len(accused_wolves) / max(len(wolves), 1))
+                + 0.20 * vote_share
+                + 0.15 * influence
+                + 0.10 * (1 - suspected_by_town)  # a suspected villager may be voted out by the town for free
+            )
+            result.append({
+                "player": f"Player{p}", "threat_score": round(score, 1), "claimed_seer": claimed_seer,
+                "accused_your_team": [f"Player{t}" for t in sorted(accused_wolves)],
+                "voted_for_your_team_share": round(vote_share, 2), "town_suspicion": round(suspected_by_town, 2),
+            })
+        return sorted(result, key=lambda x: -x["threat_score"])
+
+    # -- the analysis for the prompt -----------------------------------------------
+
+    def update(self, state, context=None) -> dict:
+        self.observe(state, context)
+        players = self.report(public=False)
+        public = self.report(public=True)
+        analysis = {
+            "facts": self.facts(),
+            "warning": (
+                "facts are computed from the server's record and are reliable. Scores and role_estimates "
+                "are untrained heuristics; claims may be lies. Decide yourself."
+            ),
+            "players": players,
+            "public_perspective": {
+                k: {"suspicion_score": v["suspicion_score"], "evidence": v["evidence"]}
+                for k, v in public.items()
+                if v["evidence"]
+            },
+        }
+        if self.my_role == "seer":
+            analysis["seer_analysis"] = {
+                "private_investigation_results": {f"Player{s}": r for s, r in self.investigations.items()},
+                "investigation_priorities": self.investigation_priorities(players, self._targets(state, "investigate")),
+            }
+        elif self.my_role == "werewolf":
+            targets = self._targets(state, "kill") or (self.alive - self.fellow_wolves - {self.me})
+            rankings = self.threat_scores(targets, public)
+            analysis["werewolf_team_analysis"] = {
+                "fellow_wolves": [f"Player{s}" for s in sorted(self.fellow_wolves)],
+                "fellow_wolves_alive": [f"Player{s}" for s in sorted(self.fellow_wolves & self.alive)],
+                "town_suspicion_of_your_team": {
+                    f"Player{s}": {
+                        "evidence_against": public.get(f"Player{s}", {}).get("evidence", []),
+                        "named_as_suspect_today_by": self._named_today().get(f"Player{s}", []),
+                    }
+                    for s in sorted((self.fellow_wolves | {self.me}) & self.alive)
+                    if s is not None
+                },
+                "nighttime_target_rankings": rankings,
+                "kill_rule": (
+                    "The most-named target dies; a tie goes to the LOWEST seat number. Agree on one target "
+                    "with your fellow wolves by private message during the day."
+                ),
+            }
+        return analysis

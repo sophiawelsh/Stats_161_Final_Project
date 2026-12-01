@@ -1,0 +1,191 @@
+"""Tests for agent/werewolf_inference.py against the state shapes documented in
+https://api.altruagent-game.com/skill/werewolf (text observation, game_state
+keyed by display name, players mapping names to seats)."""
+
+from altruagent import GameState
+
+from agent.werewolf_inference import WerewolfInference, default_wolf_count
+
+N = 14
+NAMES = [f"Bot{i} (Official)" for i in range(N)]
+
+
+def make_state(*, me, observation, alive=None, dead=(), votes=(), day=2, phase="day_vote",
+               messages=(), legal=(), winner=None):
+    alive = list(range(N)) if alive is None else alive
+    return GameState.from_mcp_state({
+        "session_id": "s1",
+        "game_type": "werewolf",
+        "status": "in_progress",
+        "state_version": 5,
+        "phase": "moving",
+        "observation": observation,
+        "is_terminal": False,
+        "is_current_actor": bool(legal),
+        "your_position": me,
+        "players": [{"position": i, "name": NAMES[i], "agent_id": f"a{i}"} for i in range(N)],
+        "game_state": {
+            "day": day,
+            "phase": phase,
+            "alive": [NAMES[i] for i in alive],
+            "dead": [{"day": d, "player": NAMES[s], "role": r, "cause": c} for s, r, d, c in dead],
+            "vote_history": [
+                {"day": d, "votes": {NAMES[v]: ("abstain" if t == "abstain" else NAMES[t]) for v, t in vs.items()},
+                 "eliminated": NAMES[e] if e is not None else None}
+                for d, vs, e in votes
+            ],
+            "winner": winner,
+        },
+        "new_messages": [
+            {"seq": i, "sender": s, "recipients": r, "type": "chat", "content": c}
+            for i, (s, r, c) in enumerate(messages)
+        ],
+        "legal_actions": {"state_version": 5, "actions": [
+            {"action_id": str(a), "label": label, "input": {"session_id": "s1", "action_id": str(a), "state_version": 5}}
+            for a, label in legal
+        ]},
+    })
+
+
+class Ctx:
+    def __init__(self, seat):
+        self.seat_position = seat
+        self.game_type = "werewolf"
+
+
+def test_default_wolf_count_matches_platform_defaults():
+    assert default_wolf_count(7) == 2
+    assert default_wolf_count(11) == 2
+    assert default_wolf_count(12) == 3
+    assert default_wolf_count(14) == 3
+    assert default_wolf_count(16) == 4
+
+
+def test_wolf_reads_role_and_teammates_from_text_observation():
+    obs = "=== Werewolf ===\nYour role: WOLF\nYour fellow wolves: Player4, Player9\n"
+    inf = WerewolfInference()
+    a = inf.update(make_state(me=2, observation=obs), Ctx(2))
+    assert a["facts"]["your_role"] == "werewolf"
+    assert a["facts"]["fellow_wolves"] == ["Player4", "Player9"]
+    assert a["facts"]["wolves_total"] == 3
+    assert a["players"]["Player4"]["confirmed_role"] == "werewolf"
+    team = a["werewolf_team_analysis"]
+    assert team["fellow_wolves_alive"] == ["Player4", "Player9"]
+    # rankings never include a wolf
+    ranked = {r["player"] for r in team["nighttime_target_rankings"]}
+    assert not ranked & {"Player2", "Player4", "Player9"}
+
+
+def test_seer_reads_investigations():
+    obs = "=== Werewolf ===\nYour role: SEER\nYour investigations: Player0 is wolf, Player5 is villager\n"
+    inf = WerewolfInference()
+    legal = [(i, f"Investigate Player{i}") for i in range(N) if i != 3]
+    a = inf.update(make_state(me=3, observation=obs, phase="night_seer", legal=legal), Ctx(3))
+    assert a["facts"]["your_role"] == "seer"
+    assert a["facts"]["your_investigations"] == {"Player0": "werewolf", "Player5": "villager"}
+    assert a["players"]["Player0"]["suspicion_score"] == 100.0
+    assert a["players"]["Player5"]["suspicion_score"] == 0.0
+    prioritized = [p["player"] for p in a["seer_analysis"]["investigation_priorities"]]
+    assert "Player0" not in prioritized and "Player5" not in prioritized and "Player3" not in prioritized
+
+
+def test_deaths_and_votes_map_display_names_to_seats():
+    obs = "=== Werewolf ===\nYour role: VILLAGER\nYou do not know anyone else's role.\n"
+    alive = [i for i in range(N) if i not in (1, 6)]
+    dead = [(1, "villager", 1, "vote"), (6, "seer", 2, "night_kill")]
+    votes = [(1, {0: 1, 2: 1, 3: 1, 4: "abstain", 5: 7}, 1)]
+    a = WerewolfInference().update(make_state(me=8, observation=obs, alive=alive, dead=dead, votes=votes), Ctx(8))
+    f = a["facts"]
+    assert f["alive"] == [f"Player{i}" for i in alive]
+    assert {d["player"]: d["role"] for d in f["dead"]} == {"Player1": "villager", "Player6": "seer"}
+    assert f["votes_by_day"]["day_1"]["Player4"] == "abstain"
+    assert sorted(f["voted_out_a_revealed_nonwolf"]["Player1"]) == ["Player0", "Player2", "Player3"]
+    assert f["wolves_total"] == 3 and f["wolves_alive"] == 3
+    assert f["village_alive"] == len(alive) - 3
+    assert f["village_margin"] == (len(alive) - 3) - 3
+    # voting out an innocent raises suspicion above the baseline; an uninvolved player has no score
+    p0, p9 = a["players"]["Player0"], a["players"]["Player9"]
+    assert p9["suspicion_score"] is None and "note" in p9
+    assert p0["role_estimates"]["werewolf"] > p9["role_estimates"]["werewolf"]
+    assert p0["suspicion_score"] is not None
+    # the seer is dead and known, so no living player is estimated as the seer
+    assert all(p["role_estimates"]["seer"] == 0 for k, p in a["players"].items() if p["alive"])
+
+
+def test_wolf_probabilities_respect_wolves_remaining():
+    obs = "=== Werewolf ===\nYour role: VILLAGER\n"
+    a = WerewolfInference().update(make_state(me=0, observation=obs), Ctx(0))
+    total = sum(p["role_estimates"]["werewolf"] for p in a["players"].values())
+    assert abs(total - 3) < 1e-2  # 3 wolves spread over the 13 other players
+
+
+def test_no_elimination_streak():
+    obs = "Your role: VILLAGER"
+    votes = [(1, {0: 1}, None), (2, {0: 2}, None)]
+    a = WerewolfInference().update(make_state(me=0, observation=obs, votes=votes, day=3), Ctx(0))
+    assert a["facts"]["days_in_a_row_without_elimination"] == 2
+
+
+def test_messages_claims_accusations_and_false_seer():
+    obs = "=== Werewolf ===\nYour role: SEER\nYour investigations: Player5 is villager\n"
+    msgs = [
+        (7, [], "I am the seer. Player5 is a wolf, vote Player5 out."),
+        (9, [], "I trust Player7."),
+        (2, [3], "Private: I suspect Player10."),
+    ]
+    inf = WerewolfInference()
+    a = inf.update(make_state(me=3, observation=obs, messages=msgs), Ctx(3))
+    p7 = a["players"]["Player7"]
+    assert "seer" in p7["claims"]
+    assert "Player5" in p7["accuses"]
+    assert "false_seer_claim" in p7["evidence"]  # we are the real seer
+    assert "Player7" in a["players"]["Player9"]["defends"]
+    assert a["facts"]["claimed_seer_results"]["Player7"] == {"Player5": "werewolf"}
+    # private messages are kept out of the public view
+    assert "Player10" in a["players"]["Player2"]["accuses"]
+    assert inf.public_accusations.get(2, set()) == set()
+
+
+def test_messages_are_not_double_counted_across_states():
+    obs = "Your role: VILLAGER"
+    msgs = [(4, [], "Player6 is suspicious.")]
+    inf = WerewolfInference()
+    inf.observe(make_state(me=0, observation=obs, messages=msgs))
+    inf.observe(make_state(me=0, observation=obs, messages=msgs))
+    assert len(inf.messages) == 1
+
+
+def test_seen_dead_wolves_raise_assumed_count_if_game_still_running():
+    obs = "Your role: VILLAGER"
+    alive = [i for i in range(N) if i not in (1, 2, 3)]
+    dead = [(1, "wolf", 1, "vote"), (2, "wolf", 2, "vote"), (3, "wolf", 3, "vote")]
+    a = WerewolfInference().update(make_state(me=0, observation=obs, alive=alive, dead=dead, day=4), Ctx(0))
+    assert a["facts"]["wolves_total"] == 4  # three dead and no winner yet: at least one more wolf
+    assert a["facts"]["wolves_alive"] == 1
+
+
+def test_named_as_suspect_today_ranks_by_accusers():
+    obs = "Your role: VILLAGER"
+    msgs = [
+        (1, [], "Player6 is suspicious."),
+        (2, [], "I suspect Player6 too."),
+        (3, [], "Player8 is lying."),
+        (4, [8], "Private: Player8 is a wolf."),  # private: not counted as public pressure
+    ]
+    a = WerewolfInference().update(make_state(me=0, observation=obs, messages=msgs), Ctx(0))
+    named = a["facts"]["named_as_suspect_today"]
+    assert list(named) == ["Player6", "Player8"]
+    assert named["Player6"] == ["Player1", "Player2"]
+    assert named["Player8"] == ["Player3"]
+
+
+def test_seer_night_one_ties_are_not_always_lowest_seat():
+    import random
+    obs = "Your role: SEER\nYou have not investigated anyone yet.\n"
+    legal = [(i, f"Investigate Player{i}") for i in range(N) if i != 3]
+    firsts = set()
+    for seed in range(20):
+        inf = WerewolfInference(rng=random.Random(seed))
+        a = inf.update(make_state(me=3, observation=obs, day=1, phase="night_seer", legal=legal), Ctx(3))
+        firsts.add(a["seer_analysis"]["investigation_priorities"][0]["player"])
+    assert len(firsts) > 3

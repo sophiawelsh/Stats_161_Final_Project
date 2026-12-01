@@ -29,3 +29,6 @@ htmlcov/
 .vscode/
 .idea/
 .DS_Store
+
+# Per-game decision logs written by agent/hybrid_llm_agent.py
+logs/
