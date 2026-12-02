@@ -243,3 +243,43 @@ def test_first_person_seer_claims_are_detected():
     inf = WerewolfInference()
     inf.observe(make_state(me=0, observation="Your role: VILLAGER", messages=msgs))
     assert {s for s, r in inf.public_claims.items() if "seer" in r} == {3, 8, 9, 11}
+
+
+def _game3_like_state(messages, day=3):
+    # Player2 (wolf) was voted out on day 2 after the seer named it; seats 10 and 13 voted elsewhere.
+    alive = [i for i in range(N) if i not in (2, 4, 7)]
+    dead = [(4, "villager", 1, "vote"), (2, "wolf", 2, "vote"), (7, "seer", 3, "night_kill")]
+    votes = [(1, {s: 4 for s in range(N) if s != 4} | {4: 10}, 4),
+             (2, {s: 2 for s in range(N) if s not in (2, 4, 10, 13)} | {2: 12, 10: 12, 13: 3}, 2)]
+    return make_state(me=0, observation="Your role: VILLAGER", alive=alive, dead=dead, votes=votes,
+                      day=day, messages=messages)
+
+
+def test_voting_elsewhere_when_a_wolf_goes_out_is_strong_evidence():
+    a = WerewolfInference().update(_game3_like_state([]), Ctx(0))
+    for wolf_like in ("Player10", "Player13"):
+        assert any(e.startswith("voted_against_wolf_elimination_Player2") for e in a["players"][wolf_like]["evidence"])
+    assert not any(e.startswith("voted_against_wolf") for e in a["players"]["Player9"]["evidence"])
+    top = [t["player"] for t in a["facts"]["top_suspects"][:2]]
+    assert set(top) == {"Player10", "Player13"}
+
+
+def test_accusing_a_wolf_only_on_its_last_day_earns_no_credit():
+    from types import SimpleNamespace
+    inf = WerewolfInference()
+    inf.observe(make_state(me=0, observation="Your role: VILLAGER", day=1))
+    inf.day = 1  # Player11 accuses Player2 a day early: real credit
+    inf._ingest_message(SimpleNamespace(index=1, type="chat", sender=11, recipients=[], content="I suspect Player2."))
+    inf.day = 2  # Player13 only joins on Player2's last day: no credit
+    inf._ingest_message(SimpleNamespace(index=2, type="chat", sender=13, recipients=[], content="I'm voting for Player2."))
+    a = inf.update(_game3_like_state([]), Ctx(0))
+    assert "accused_wolf_Player2" in a["players"]["Player11"]["evidence"]
+    assert "accused_wolf_Player2_only_on_its_last_day" in a["players"]["Player13"]["evidence"]
+
+
+def test_endgame_flag():
+    alive = [0, 9, 13, 5, 11]
+    dead = [(s, "villager", 1, "vote") for s in range(N) if s not in alive and s not in (2, 10)]
+    dead += [(2, "wolf", 2, "vote"), (10, "wolf", 3, "vote")]
+    a = WerewolfInference().update(make_state(me=0, observation="Your role: VILLAGER", alive=alive, dead=dead, day=6), Ctx(0))
+    assert a["facts"]["wolves_alive"] == 1 and a["facts"]["endgame"] is True

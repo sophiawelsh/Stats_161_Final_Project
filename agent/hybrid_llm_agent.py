@@ -196,6 +196,20 @@ class LLMAgent:
         self._rng.shuffle(shown)  # no bias toward the lowest seat when the evidence is even
         choice = _discrete_choice(shown)
         choice.fallback = lambda: _werewolf_fallback(actions, analysis, role, self._werewolf.fellow_wolves)
+        facts = analysis.get("facts", {})
+        is_vote = any((a.label or "").lower().startswith("vote to eliminate") for a in actions)
+        if (role in ("villager", "seer") and is_vote and facts.get("top_suspects")
+                and (facts.get("endgame") or facts.get("clear_top_suspect"))):
+            top = facts["top_suspects"][0]
+            why = (f"ENDGAME: {facts['wolves_alive']} wolf/wolves left and village_margin is {facts['village_margin']}, "
+                   "so one more wrong elimination can lose the game." if facts.get("endgame") else
+                   f"CLEAR SUSPECT: the evidence points far more at {top['player']} than at anyone else.")
+            choice.prompt["instructions"] = (
+                f"{why} Vote for the strongest suspect by evidence, "
+                f"facts.top_suspects[0] = {top['player']} (evidence: {', '.join(top['evidence']) or 'none'}), "
+                "unless you have SPECIFIC evidence (a seer result, a vote record, a contradiction) that points "
+                "elsewhere. Today's discussion and who is being piled on are not evidence."
+            )
         value, answer = self._ask(choice, state, context, counter="decision_calls", analysis=analysis)
         if value is None:
             value = choice.fallback()
@@ -255,16 +269,28 @@ class LLMAgent:
             return TERMINATE_MESSAGING
         self._round_requests += 1
 
+        analysis = None
         if is_werewolf:
+            analysis = self._werewolf.update(state, context)
             allies = sorted(self._werewolf.fellow_wolves & self._werewolf.alive) if role == "werewolf" else []
             choice = _werewolf_message_choice(
                 state, requests_left=budget - self._round_requests, role=role,
                 fellow_wolves=allies, not_yet_messaged=[s for s in allies if s not in self._wolves_messaged],
                 seer_may_reveal=self._seer_may_reveal() if role == "seer" else True,
             )
+            facts = analysis.get("facts", {})
+            if (role in ("villager", "seer") and facts.get("top_suspects")
+                    and (facts.get("endgame") or facts.get("clear_top_suspect"))):
+                top = facts["top_suspects"][0]
+                choice.prompt["instructions"] += (
+                    f" {'ENDGAME: one more wrong elimination can lose the game.' if facts.get('endgame') else 'CLEAR SUSPECT:'}"
+                    f" Unless you have specific evidence "
+                    f"against it, make the case for the strongest suspect by evidence, {top['player']} "
+                    f"({', '.join(top['evidence'][:4]) or 'see facts'}), and ask others to vote for them."
+                )
         else:
             choice = _message_choice(state, requests_left=budget - self._round_requests)
-        value, _ = self._ask(choice, state, context, counter="message_calls")
+        value, _ = self._ask(choice, state, context, counter="message_calls", analysis=analysis)
         if isinstance(value, SendMessage) and value.recipients:
             self._wolves_messaged.update(value.recipients)
         if value is None:

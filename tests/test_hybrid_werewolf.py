@@ -180,3 +180,21 @@ def test_seer_may_reveal_against_a_counterclaim():
                     messages=[(3, [], "I am the seer. Player10 is a wolf.")])
     st.phase = "messaging"
     assert agent.choose_message(st, Ctx(seat=10)).content == reveal["message"]
+
+
+def test_villager_vote_is_steered_to_a_clear_top_suspect():
+    # Two wolves already voted out; Player13 voted elsewhere both times, everyone else voted with the town.
+    alive = [0, 1, 3, 5, 6, 9, 11, 12, 13]
+    dead = [(4, "villager", 1, "vote"), (2, "wolf", 2, "vote"), (10, "wolf", 3, "vote"),
+            (7, "seer", 3, "night_kill"), (8, "villager", 2, "night_kill")]
+    votes = [(2, {s: 2 for s in alive if s != 13} | {13: 3, 10: 12}, 2),
+             (3, {s: 10 for s in alive if s != 13} | {13: 12}, 10)]
+    legal = [(i, f"Vote to eliminate Player{i}") for i in alive if i != 0] + [(N, "Abstain")]
+    provider = ScriptedProvider({"action_id": "13", "reasoning_summary": "x"})
+    agent = h.LLMAgent(provider, log=lambda *_: None)
+    st = make_state(me=0, observation="Your role: VILLAGER", alive=alive, dead=dead, votes=votes, day=4, legal=legal)
+    agent.choose_action(st, Ctx(seat=0))
+    facts = provider.prompts[0]["werewolf_analysis"]["facts"]
+    assert facts["top_suspects"][0]["player"] == "Player13"
+    assert facts["clear_top_suspect"] == "Player13"
+    assert "Player13" in provider.prompts[0]["instructions"]

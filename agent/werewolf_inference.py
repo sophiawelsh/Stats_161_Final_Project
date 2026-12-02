@@ -46,6 +46,8 @@ WEIGHTS = {
     # village voted out an innocent "first accuser". Kept below a voting signal's weight.
     "started_push_on_innocent": 0.5,
     "started_push_on_wolf": -0.5,
+    # Voted for someone else on a day the town voted out a wolf (e.g. after the seer named it).
+    "voted_against_wolf_elimination": 0.9,
 }
 FIRST_PUSHERS = 3  # how many of the earliest accusers count as having started a push
 
@@ -452,6 +454,12 @@ class WerewolfInference:
             day = entry.get("day")
             if target is None:
                 continue
+            out = entry.get("eliminated")
+            if out is not None and out != p and target != out and known.get(out) == "werewolf":
+                # The town voted out a wolf and this player voted elsewhere: in a test game the
+                # last surviving wolf did exactly this on both days its partners went out.
+                evidence.append((f"voted_against_wolf_elimination_Player{out}_day_{day}",
+                                 WEIGHTS["voted_against_wolf_elimination"]))
             if target == "abstain":
                 evidence.append((f"abstained_day_{day}", WEIGHTS["abstained"]))
                 continue
@@ -464,7 +472,14 @@ class WerewolfInference:
         for target in accusations.get(p, set()):
             role = known.get(target)
             if role == "werewolf":
-                evidence.append((f"accused_wolf_Player{target}", WEIGHTS["accused_known_wolf"]))
+                # Credit only an accusation made BEFORE the wolf's last day. Turning on a partner the
+                # day they are already being voted out costs a wolf nothing.
+                death_day = (self.revealed.get(target) or {}).get("day")
+                first_day = next((d for d, s in self.accusation_order.get(target, []) if s == p), None)
+                if death_day is None or (first_day is not None and first_day < death_day):
+                    evidence.append((f"accused_wolf_Player{target}", WEIGHTS["accused_known_wolf"]))
+                else:
+                    evidence.append((f"accused_wolf_Player{target}_only_on_its_last_day", 0.0))
             elif role in ("villager", "seer"):
                 evidence.append((f"accused_nonwolf_Player{target}", WEIGHTS["accused_known_nonwolf"]))
         for target in defenses.get(p, set()):
@@ -603,6 +618,24 @@ class WerewolfInference:
                 if v["evidence"]
             },
         }
+        if self.my_role != "werewolf":
+            facts = analysis["facts"]
+            ranked = sorted(
+                ((k, v) for k, v in players.items() if v["alive"] and v["suspicion_score"] is not None
+                 and v["confirmed_role"] in (None, "werewolf")),
+                key=lambda kv: -kv[1]["role_estimates"]["werewolf"],
+            )
+            facts["top_suspects"] = [
+                {"player": k, "suspicion_score": v["suspicion_score"], "evidence": v["evidence"]} for k, v in ranked[:3]
+            ]
+            facts["endgame"] = facts["wolves_alive"] <= 2 and facts["village_margin"] <= 3
+            # One suspect far ahead of the rest (score >= 50 and at least twice the next): the
+            # evidence is clear enough that the vote should not drift to whoever is piled on today.
+            scores = [t["suspicion_score"] for t in facts["top_suspects"]]
+            facts["clear_top_suspect"] = (
+                facts["top_suspects"][0]["player"]
+                if scores and scores[0] >= 50 and (len(scores) < 2 or scores[0] >= 2 * scores[1]) else None
+            )
         if self.my_role == "seer":
             analysis["seer_analysis"] = {
                 "private_investigation_results": {f"Player{s}": r for s, r in self.investigations.items()},
