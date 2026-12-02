@@ -95,9 +95,13 @@ _WEREWOLF_PUBLIC_RULES = (
 # 15 s per draft pick. The model's answer, retry included, must arrive well
 # inside them, leaving a few seconds for the runtime to read the state and
 # send the move. A hung first request still leaves time for a retry.
-POKEMON_DECISION_SECONDS = 40.0
-POKEMON_DRAFT_SECONDS = 10.0
-POKEMON_REQUEST_SECONDS = 25.0
+POKEMON_DECISION_SECONDS = 40.0  # kept for reference; battle decisions use _time_budget below
+POKEMON_DRAFT_SECONDS = 9.0       # of 15 s per pick (a missed pick is a random card)
+POKEMON_PREVIEW_SECONDS = 30.0    # of 90 s at Team Preview (not from the bank)
+POKEMON_BATTLE_SECONDS = 15.0     # at most this per battle decision
+POKEMON_SAFETY_SECONDS = 8.0      # stay this far ahead of the platform's random move at ~50 s
+POKEMON_DECISIONS_TO_RESERVE = 12  # never spend more than bank / 12 on one decision
+POKEMON_REQUEST_SECONDS = 15.0
 MIN_ATTEMPT_SECONDS = 3.0  # less time left than this: play the fallback now
 
 # Keys of GameAPI's state payload the model doesn't need (options are sent
@@ -623,10 +627,37 @@ def _werewolf_message_choice(state: GameState, *, requests_left: int, role: str 
 
 def _time_budget(state: GameState, context: DecisionContext) -> float | None:
     """Seconds the model may take for this decision, or None for no limit
-    (every game but Pokémon, as before)."""
+    (every game but Pokémon).
+
+    Pokémon's clocks: 15 s per draft pick; 90 s at Team Preview (no bank); in battle
+    the platform plays a random move at ~50 s, and ONE 7-minute bank covers the whole
+    battle (empty bank = forfeit). The old fixed 40 s per decision could empty the
+    bank in about ten turns, so battle decisions get a share of what is left.
+    """
     if not (context.game_type or "").startswith("pokemon"):
         return None
-    return POKEMON_DRAFT_SECONDS if state.phase == "draft" else POKEMON_DECISION_SECONDS
+    if state.phase == "draft":
+        return POKEMON_DRAFT_SECONDS
+    if state.phase == "team_preview":
+        return POKEMON_PREVIEW_SECONDS
+    clock = _pokemon_clock(state)
+    budget = POKEMON_BATTLE_SECONDS
+    if clock.get("decision_seconds_left") is not None:
+        budget = min(budget, clock["decision_seconds_left"] - POKEMON_SAFETY_SECONDS)
+    if clock.get("bank_seconds_left") is not None:
+        # Plan for at least POKEMON_DECISIONS_TO_RESERVE more decisions out of the bank.
+        budget = min(budget, clock["bank_seconds_left"] / POKEMON_DECISIONS_TO_RESERVE)
+    return max(0.0, budget)
+
+
+def _pokemon_clock(state: GameState) -> dict:
+    """observation.clock ({decision_seconds_left, bank_seconds_left}) when Showdown has
+    reported it for this decision, else {}."""
+    obs = state.raw.get("observation")
+    clock = obs.get("clock") if isinstance(obs, dict) else None
+    if not isinstance(clock, dict):
+        return {}
+    return {k: float(v) for k, v in clock.items() if isinstance(v, (int, float)) and not isinstance(v, bool)}
 
 
 def _accepts_timeout(provider: Any) -> bool:
