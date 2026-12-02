@@ -152,8 +152,9 @@ def test_fallback_plays_the_best_scored_moves_not_fake_out_spam():
     assert payload["slot_1"]["target"] == 1  # Drain Punch is super effective on Incineroar (Dark)
 
 
-def test_the_hybrid_agent_uses_the_shortlist_for_doubles_turns():
+def test_the_hybrid_agent_uses_the_shortlist_for_doubles_turns(tmp_path, monkeypatch):
     import agent.hybrid_llm_agent as h
+    monkeypatch.setattr(h, "LOG_DIR", tmp_path)  # keep test decisions out of the real game logs
 
     class Provider:
         model = "fake"
