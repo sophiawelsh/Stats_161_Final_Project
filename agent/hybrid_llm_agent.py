@@ -184,21 +184,52 @@ class LLMAgent:
         actions = list(state.legal_actions)
         if not actions:
             raise InvalidChoice("choose_action was called with no legal actions.")
+        ww = self._werewolf
+        is_vote = any((a.label or "").lower().startswith("vote to eliminate") for a in actions)
+        is_kill = any((a.label or "").lower().startswith("kill") for a in actions)
+        lead_target = None
         if role == "werewolf":
             # Never vote out (or be offered) a fellow wolf; the server already omits them at night.
-            safe = [a for a in actions if _action_seat(a) not in self._werewolf.fellow_wolves]
+            safe = [a for a in actions if _action_seat(a) not in ww.fellow_wolves]
             actions = safe or actions
+            if is_kill:
+                # Split night votes kill the lowest seat named, not the agreed target. The lowest-seat
+                # living wolf decides; everyone (the lead included) plays the target it named privately.
+                lead = min((ww.fellow_wolves & ww.alive) | {ww.me})
+                lead_target = self._named_kill_target(lead, actions)
+                if lead_target is not None:
+                    actions = [lead_target]
         elif role == "seer" and any((a.label or "").lower().startswith("investigate") for a in actions):
             # The server allows re-checking a player; it never tells us anything new.
-            fresh = [a for a in actions if _action_seat(a) not in self._werewolf.investigations]
+            fresh = [a for a in actions if _action_seat(a) not in ww.investigations]
             actions = fresh or actions
+        elif role == "seer" and is_vote:
+            # Never vote out a player your own checks cleared (a test-game seer did exactly that).
+            cleared = {s for s, r in ww.investigations.items() if r != "werewolf"}
+            actions = [a for a in actions if _action_seat(a) not in cleared] or actions
+        elif role == "villager" and is_vote:
+            # Never vote out the only seer claimant whose results all match the revealed roles.
+            credible = ww.credible_seer()
+            if credible is not None:
+                actions = [a for a in actions if _action_seat(a) != credible] or actions
+        if lead_target is not None:
+            # The lead wolf's model already chose this target in its private message; asking this
+            # wolf's model to pick from one option would add nothing.
+            self._log(f"[llm] werewolf: following the lead wolf's target {lead_target.label}")
+            return WithReasoning(lead_target, _public_summary(lead_target, role, ""))
         shown = actions[:]
         self._rng.shuffle(shown)  # no bias toward the lowest seat when the evidence is even
         choice = _discrete_choice(shown)
         choice.fallback = lambda: _werewolf_fallback(actions, analysis, role, self._werewolf.fellow_wolves)
         facts = analysis.get("facts", {})
-        is_vote = any((a.label or "").lower().startswith("vote to eliminate") for a in actions)
-        if (role in ("villager", "seer") and is_vote and facts.get("top_suspects")
+        seer_wolf = facts.get("credible_seer_wolf_call")
+        if role == "villager" and is_vote and seer_wolf and any(f"Player{_action_seat(a)}" == seer_wolf for a in actions):
+            choice.prompt["instructions"] = (
+                f"SEER RESULT: {facts.get('credible_seer_claim')} is the only seer claimant and every result they "
+                f"gave matches the revealed roles. They named {seer_wolf} as a wolf. Vote for {seer_wolf} unless "
+                "you have specific evidence that the claim is false."
+            )
+        elif (role in ("villager", "seer") and is_vote and facts.get("top_suspects")
                 and (facts.get("endgame") or facts.get("clear_top_suspect"))):
             top = facts["top_suspects"][0]
             why = (f"ENDGAME: {facts['wolves_alive']} wolf/wolves left and village_margin is {facts['village_margin']}, "
@@ -277,6 +308,7 @@ class LLMAgent:
                 state, requests_left=budget - self._round_requests, role=role,
                 fellow_wolves=allies, not_yet_messaged=[s for s in allies if s not in self._wolves_messaged],
                 seer_may_reveal=self._seer_may_reveal() if role == "seer" else True,
+                lead_wolf=min(set(allies) | {self._werewolf.me}) if role == "werewolf" and self._werewolf.me is not None else None,
             )
             facts = analysis.get("facts", {})
             if (role in ("villager", "seer") and facts.get("top_suspects")
@@ -306,11 +338,30 @@ class LLMAgent:
 
     def _seer_may_reveal(self) -> bool:
         """Revealing makes the seer the next target. It pays only when the seer has
-        found a wolf, someone else claims seer, or the village is close to losing."""
+        found a wolf, someone else claims seer, a player the seer cleared is today's
+        leading suspect (revealing saves an innocent), or the village is close to losing."""
         ww = self._werewolf
         found_wolf = any(r == "werewolf" for s, r in ww.investigations.items() if s in ww.alive)
         counterclaim = any("seer" in r for s, r in ww.public_claims.items() if s != ww.me and s in ww.alive)
-        return found_wolf or counterclaim or ww.facts()["village_margin"] <= 2
+        cleared = {f"Player{s}" for s, r in ww.investigations.items() if r != "werewolf" and s in ww.alive}
+        leading = list(ww.facts()["named_as_suspect_today"])[:2]
+        saves_innocent = any(p in cleared for p in leading)
+        return found_wolf or counterclaim or saves_innocent or ww.facts()["village_margin"] <= 2
+
+    def _named_kill_target(self, lead: int, actions: list[LegalAction]) -> LegalAction | None:
+        """The kill target the lead wolf named in its latest private message to a fellow
+        wolf (sent during the day just before this night), if it is a legal target."""
+        by_seat = {_action_seat(a): a for a in actions}
+        night_day = self._werewolf.day or 0
+        for entry in reversed(self._transcript):
+            if entry.get("from") != f"Player{lead}" or entry.get("to") == "everyone":
+                continue
+            if entry.get("day") is not None and entry["day"] < night_day - 1:
+                break
+            for seat in re.findall(r"Player\s*(\d+)", entry.get("text", "")):
+                if int(seat) in by_seat:
+                    return by_seat[int(seat)]
+        return None
 
     # -- shared ---------------------------------------------------------------------
 
@@ -482,7 +533,7 @@ _SEER_REVEAL = re.compile(
 
 def _werewolf_message_choice(state: GameState, *, requests_left: int, role: str | None,
                              fellow_wolves: list[int], not_yet_messaged: list[int],
-                             seer_may_reveal: bool = True) -> Choice:
+                             seer_may_reveal: bool = True, lead_wolf: int | None = None) -> Choice:
     me = state.raw.get("your_position")
     players = [p["position"] for p in state.raw.get("players") or [] if isinstance(p, dict)
                and isinstance(p.get("position"), int)]
@@ -538,6 +589,14 @@ def _werewolf_message_choice(state: GameState, *, requests_left: int, role: str 
             " Revealing is allowed now." if seer_may_reveal else
             " Do NOT reveal yet: you have no wolf result, nobody else claims seer and the village is not close "
             "to losing. Do not mention being the seer or your checks; argue from votes and claims like a villager."
+        )
+    if role == "werewolf" and fellow_wolves and lead_wolf is not None:
+        instructions += (
+            " You are the LEAD wolf: the first player you name in a private message to a fellow wolf becomes "
+            "tonight's kill for the whole team (code plays it), so name exactly one target and choose it well."
+            if lead_wolf == me else
+            f" Player{lead_wolf} is the lead wolf and picks tonight's kill; code plays the target they name "
+            "privately. Use your private message to suggest a target to them, or agree with theirs."
         )
     if role == "werewolf" and not_yet_messaged:
         instructions += (

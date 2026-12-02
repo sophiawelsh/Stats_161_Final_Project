@@ -44,8 +44,8 @@ WEIGHTS = {
     # onto a bandwagon, so who STARTED it says much more than who voted for it.
     # A lead, not proof: in one test game it pointed at all three wolves, in the next the
     # village voted out an innocent "first accuser". Kept below a voting signal's weight.
-    "started_push_on_innocent": 0.5,
-    "started_push_on_wolf": -0.5,
+    "started_push_on_innocent": 0.2,
+    "started_push_on_wolf": -0.3,
     # Voted for someone else on a day the town voted out a wolf (e.g. after the seer named it).
     "voted_against_wolf_elimination": 0.9,
 }
@@ -400,6 +400,10 @@ class WerewolfInference:
                 for s, v in sorted(self._first_pushers().items())
             },
             "role_claims": {f"Player{s}": sorted(r) for s, r in self.public_claims.items() if r},
+            "credible_seer_claim": None if (cs := self.credible_seer()) is None else f"Player{cs}",
+            "credible_seer_wolf_call": next(
+                (f"Player{t}" for t, r in sorted(self.seer_claim_results.get(cs, {}).items())
+                 if r == "werewolf" and t in self.alive), None) if cs is not None else None,
             "claimed_seer_results": {
                 f"Player{s}": {f"Player{t}": r for t, r in res.items()}
                 for s, res in self.seer_claim_results.items()
@@ -412,6 +416,24 @@ class WerewolfInference:
             facts["your_investigations"] = {f"Player{s}": r for s, r in sorted(self.investigations.items())}
         return facts
 
+    def credible_seer(self) -> int | None:
+        """The one living player who claims seer, if every result they announced matches the
+        roles revealed since (and nothing rules them out). In a test game the village voted out
+        exactly such a seer; villagers are not offered this player at all."""
+        if self.my_role == "seer" or any(i.get("role") == "seer" for i in self.revealed.values()):
+            return None
+        claimants = [s for s, r in self.public_claims.items() if "seer" in r and s in self.alive and s != self.me]
+        if len(claimants) != 1:
+            return None
+        seer = claimants[0]
+        for target, said in self.seer_claim_results.get(seer, {}).items():
+            if target == self.me and said == "werewolf" and self.my_role != "werewolf":
+                return None  # they called me a wolf and I know I'm not
+            actual = (self.revealed.get(target) or {}).get("role")
+            if actual is not None and (said == "werewolf") != (actual == "werewolf"):
+                return None
+        return seer
+
     def _first_pushers(self) -> dict[int, dict]:
         """For each player voted out so far: who first pushed them publicly (up to
         the day of the vote), and the role that was revealed."""
@@ -420,7 +442,10 @@ class WerewolfInference:
             if info.get("cause") != "vote" or not info.get("role"):
                 continue
             day = info.get("day")
-            pushers = [s for d, s in self.accusation_order.get(seat, []) if d is not None and (day is None or d <= day)]
+            # Day-1 pushes carry no information (nobody knows anything yet) and in a test game they
+            # started a chain in which each wrong push's accusers became the next villager voted out.
+            pushers = [s for d, s in self.accusation_order.get(seat, [])
+                       if d is not None and d >= 2 and (day is None or d <= day)]
             if pushers:
                 result[seat] = {"role": info["role"], "day": day, "pushers": pushers[:FIRST_PUSHERS]}
         return result

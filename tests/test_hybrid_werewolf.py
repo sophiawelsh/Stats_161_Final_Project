@@ -198,3 +198,60 @@ def test_villager_vote_is_steered_to_a_clear_top_suspect():
     assert facts["top_suspects"][0]["player"] == "Player13"
     assert facts["clear_top_suspect"] == "Player13"
     assert "Player13" in provider.prompts[0]["instructions"]
+
+
+def test_seer_is_never_offered_a_player_it_cleared_in_the_vote():
+    obs = "=== Werewolf ===\nYour role: SEER\nYour investigations: Player1 is villager, Player6 is villager\n"
+    provider = ScriptedProvider({"action_id": "5", "reasoning_summary": "x"})
+    agent = h.LLMAgent(provider, log=lambda *_: None)
+    legal = [(i, f"Vote to eliminate Player{i}") for i in range(N) if i != 11] + [(N, "Abstain")]
+    agent.choose_action(make_state(me=11, observation=obs, legal=legal, day=3), Ctx(seat=11))
+    offered = {a["action_id"] for a in provider.prompts[0]["legal_actions"]}
+    assert "1" not in offered and "6" not in offered and "5" in offered
+
+
+def test_seer_may_reveal_to_save_a_cleared_player_under_pressure():
+    obs = "=== Werewolf ===\nYour role: SEER\nYour investigations: Player1 is villager\n"
+    reveal = {"decision": "send", "message": "I am the seer and I checked Player1: villager. Don't vote them.", "recipient": None}
+    agent = h.LLMAgent(ScriptedProvider(reveal), log=lambda *_: None)
+    st = make_state(me=11, observation=obs, legal=[], day=2, messages=[
+        (6, [], "I'm voting for Player1."), (9, [], "I'm voting for Player1 too.")])
+    st.phase = "messaging"
+    assert agent.choose_message(st, Ctx(seat=11)).content == reveal["message"]
+
+
+def test_villager_cannot_vote_out_a_credible_seer_and_is_told_its_wolf_call():
+    alive = [i for i in range(N) if i not in (1, 6)]
+    dead = [(1, "villager", 2, "vote"), (6, "villager", 3, "vote")]
+    msgs = [(11, [], "I am the seer: Player1 is a villager, Player6 is a villager, Player2 is a wolf.")]
+    legal = [(i, f"Vote to eliminate Player{i}") for i in alive if i != 0] + [(N, "Abstain")]
+    provider = ScriptedProvider({"action_id": "2", "reasoning_summary": "x"})
+    agent = h.LLMAgent(provider, log=lambda *_: None)
+    agent.choose_action(make_state(me=0, observation="Your role: VILLAGER", alive=alive, dead=dead,
+                                   day=4, legal=legal, messages=msgs), Ctx(seat=0))
+    offered = {a["action_id"] for a in provider.prompts[0]["legal_actions"]}
+    assert "11" not in offered
+    assert "Player2" in provider.prompts[0]["instructions"]
+
+
+def test_every_wolf_plays_the_lead_wolfs_named_target():
+    # Player2 is the lowest-seat living wolf; it privately named Player7 during day 1.
+    obs = "=== Werewolf ===\nYour role: WOLF\nYour fellow wolves: Player2, Player9\n"
+    kills = [(i, f"Kill Player{i}") for i in range(N) if i not in (2, 4, 9)]
+    provider = ScriptedProvider()  # must not be asked: the target is fixed
+    agent = h.LLMAgent(provider, log=lambda *_: None)
+    day1 = make_state(me=4, observation=obs, legal=[], day=1, phase="day_vote",
+                      messages=[(2, [4], "Kill Player7 tonight, they are the seer-like one.")])
+    agent._remember(day1)
+    provider.answers = [{"action_id": "12", "reasoning_summary": "x"}]
+    result = agent.choose_action(make_state(me=4, observation=obs, legal=kills, day=2, phase="night_wolf"), Ctx(seat=4))
+    assert result.action.label == "Kill Player7"
+
+
+def test_lead_wolf_without_a_named_target_lets_the_model_choose():
+    kills = [(i, f"Kill Player{i}") for i in range(N) if i not in (2, 4, 9)]
+    provider = ScriptedProvider({"action_id": "12", "reasoning_summary": "x"})
+    agent = h.LLMAgent(provider, log=lambda *_: None)
+    result = agent.choose_action(make_state(me=2, observation=WOLF_OBS.replace("Player4, Player9", "Player4, Player9"),
+                                            legal=kills, day=2, phase="night_wolf"), Ctx(seat=2))
+    assert result.action.label == "Kill Player12"

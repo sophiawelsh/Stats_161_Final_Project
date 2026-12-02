@@ -199,8 +199,8 @@ def test_targeted_accusation_names_only_the_target():
 
 
 def test_first_pushers_of_an_innocent_become_suspects():
-    # Day 1: seats 6, 9, 0 push Player1 first ("silence"), then many pile on. Day 2: Player1 is
-    # voted out and revealed as a villager.
+    # Day 2: seats 6, 9, 0 push Player1 first ("silence"), then many pile on; Player1 is voted
+    # out and revealed as a villager. (Day-1 pushes are ignored; see the test below.)
     day1 = [
         (6, [], "I'm concerned about Player1's silence today. I'm voting for Player1."),
         (9, [], "I'm voting for Player1 due to the lack of evidence against them."),
@@ -209,7 +209,7 @@ def test_first_pushers_of_an_innocent_become_suspects():
         (7, [], "I'm voting for Player1 since they are quiet."),
     ]
     inf = WerewolfInference()
-    inf.observe(make_state(me=4, observation="Your role: VILLAGER", messages=day1, day=1))
+    inf.observe(make_state(me=4, observation="Your role: VILLAGER", messages=day1, day=2))
     alive = [i for i in range(N) if i != 1]
     votes = [(2, {s: 1 for s in alive if s != 4} | {4: 1}, 1)]
     a = inf.update(make_state(me=4, observation="Your role: VILLAGER", alive=alive,
@@ -218,6 +218,44 @@ def test_first_pushers_of_an_innocent_become_suspects():
     assert push["first_accusers"] == ["Player6", "Player9", "Player0"]
     top3 = sorted(a["players"], key=lambda k: -(a["players"][k]["suspicion_score"] or 0))[:3]
     assert set(top3) == {"Player6", "Player9", "Player0"}
+
+
+def test_day_one_pushes_are_ignored():
+    msgs = [(6, [], "I'm voting for Player4 for being quiet.")]
+    inf = WerewolfInference()
+    inf.observe(make_state(me=0, observation="Your role: VILLAGER", messages=msgs, day=1))
+    alive = [i for i in range(N) if i != 4]
+    a = inf.update(make_state(me=0, observation="Your role: VILLAGER", alive=alive,
+                              dead=[(4, "villager", 1, "vote")], day=2), Ctx(0))
+    assert a["facts"]["first_to_push_each_eliminated_player"] == {}
+
+
+def test_credible_seer_is_detected_and_named_wolf_reported():
+    # Player11 claims seer; its villager results for Player1 and Player6 match their revealed roles.
+    from types import SimpleNamespace
+    inf = WerewolfInference()
+    alive = [i for i in range(N) if i not in (1, 6)]
+    inf.observe(make_state(me=0, observation="Your role: VILLAGER", alive=alive, day=4,
+                           dead=[(1, "villager", 2, "vote"), (6, "villager", 3, "vote")]))
+    inf._ingest_message(SimpleNamespace(index=50, type="chat", sender=11, recipients=[],
+        content="I am the seer: Player1 is a villager, Player6 is a villager, Player2 is a wolf."))
+    f = inf.facts()
+    assert f["credible_seer_claim"] == "Player11"
+    assert f["credible_seer_wolf_call"] == "Player2"
+    # a second claimant makes neither credible
+    inf._ingest_message(SimpleNamespace(index=51, type="chat", sender=2, recipients=[], content="I am the seer."))
+    assert inf.facts()["credible_seer_claim"] is None
+
+
+def test_seer_claim_contradicted_by_a_revealed_role_is_not_credible():
+    from types import SimpleNamespace
+    inf = WerewolfInference()
+    alive = [i for i in range(N) if i != 1]
+    inf.observe(make_state(me=0, observation="Your role: VILLAGER", alive=alive, day=3,
+                           dead=[(1, "villager", 2, "vote")]))
+    inf._ingest_message(SimpleNamespace(index=60, type="chat", sender=5, recipients=[],
+        content="I am the seer: Player1 is a wolf."))
+    assert inf.facts()["credible_seer_claim"] is None
 
 
 def test_talking_about_the_seer_is_not_claiming_seer():
