@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 from pathlib import Path
+from agent.pokemon_shortlist import PokemonShortlist
 from agent.werewolf_inference import WerewolfInference
 
 import inspect
@@ -148,7 +149,12 @@ class LLMAgent:
         self._werewolf = WerewolfInference()
         self._provider = provider
         self._provider_takes_timeout = _accepts_timeout(provider)
-        self._adapters = STRUCTURED_ADAPTERS if adapters is None else adapters
+        # Pokémon doubles turns go through the code shortlist (per-match memory: who just
+        # entered, who used Protect last turn); everything else uses the starter's adapters.
+        self._pokemon = PokemonShortlist()
+        self._adapters = (
+            {**STRUCTURED_ADAPTERS, "doubles_turn": self._pokemon.doubles_choice} if adapters is None else adapters
+        )
         self._realtime_players = REALTIME_PLAYERS if realtime_players is None else realtime_players
         self._realtime: Any = None  # this match's real-time player, created on first use
         self._log = log
@@ -751,8 +757,21 @@ def _message_choice(state: GameState, *, requests_left: int) -> Choice:
     )
 
 
+PROTOCOL_LOG_LINES = 40  # Pokémon: keep only the most recent battle-log lines
+
+
 def _state_json(state: GameState) -> str:
     data = {key: value for key, value in state.raw.items() if key not in _OMITTED_STATE_KEYS}
+    obs = data.get("observation")
+    if isinstance(obs, dict) and "protocol_log" in obs:
+        # The raw Showdown log grows every turn; in a test game it pushed the state past the
+        # character limit on 21 of 27 turns, cutting off the end of the board. Keep the recent part.
+        log = obs["protocol_log"]
+        if isinstance(log, list):
+            log = log[-PROTOCOL_LOG_LINES:]
+        elif isinstance(log, str):
+            log = "\n".join(log.splitlines()[-PROTOCOL_LOG_LINES:])
+        data = {**data, "observation": {**obs, "protocol_log": log}}
     text = json.dumps(data, ensure_ascii=False, separators=(",", ":"), default=str)
     if len(text) > STATE_CHAR_LIMIT:
         text = text[:STATE_CHAR_LIMIT] + "...(truncated)"
