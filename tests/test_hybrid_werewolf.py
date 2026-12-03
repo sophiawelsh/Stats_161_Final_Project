@@ -426,3 +426,33 @@ def test_villager_is_told_to_call_out_a_wolf_slip():
     st.phase = "messaging"
     agent.choose_message(st, Ctx(seat=0))
     assert "WOLF SLIP: Player10" in provider.prompts[0]["instructions"]
+
+
+DAY1_SUSPECT = [(s, [], "I'm voting for Player0, they've been quiet.") for s in (1, 3, 5)]
+
+
+def test_lead_wolf_cannot_name_todays_leading_suspect():
+    doomed = {"decision": "send", "message": "Let's go with Player0 for tonight's kill target.", "recipient": 4}
+    trusted = {"decision": "send", "message": "Kill Player7 tonight.", "recipient": 4}
+    provider = ScriptedProvider(doomed, trusted)
+    agent = h.LLMAgent(provider, log=lambda *_: None)
+    st = make_state(me=2, observation=WOLF_OBS, legal=[], day=1, messages=DAY1_SUSPECT)
+    st.phase = "messaging"
+    assert agent.choose_message(st, Ctx()).content == trusted["message"]
+    assert "Not allowed today: Player0" in provider.prompts[0]["instructions"]
+
+
+def test_if_the_named_target_died_wolves_play_the_top_ranked_target():
+    # Lead (seat 2 = me) named Player0 on day 1; Player0 was then voted out. Night 2: no model call, rank #1 is played.
+    alive = [i for i in range(N) if i != 0]
+    kills = [(i, f"Kill Player{i}") for i in alive if i not in (2, 4, 9)]
+    provider = ScriptedProvider()
+    agent = h.LLMAgent(provider, log=lambda *_: None)
+    agent._remember(make_state(me=2, observation=WOLF_OBS, legal=[], day=1,
+                               messages=[(2, [4], "Kill Player0 tonight.")]))
+    st = make_state(me=2, observation=WOLF_OBS, legal=kills, day=2, phase="night_wolf", alive=alive,
+                    dead=[(0, "villager", 1, "vote")])
+    result = agent.choose_action(st, Ctx())
+    top = agent._werewolf.update(st, Ctx())["werewolf_team_analysis"]["nighttime_target_rankings"][0]["player"]
+    assert result.action.label == f"Kill {top}"
+    assert provider.prompts == []

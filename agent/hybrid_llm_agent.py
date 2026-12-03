@@ -215,7 +215,13 @@ class LLMAgent:
                 # Split night votes kill the lowest seat named, not the agreed target. The lowest-seat
                 # living wolf decides; everyone (the lead included) plays the target it named privately.
                 lead = min((ww.fellow_wolves & ww.alive) | {ww.me})
-                lead_target = self._named_kill_target(lead, actions)
+                lead_target, named_any = self._named_kill_target(lead, actions)
+                if lead_target is None and (named_any or lead != ww.me):
+                    # The named target is gone (e.g. voted out today), or the lead sent us nothing usable:
+                    # every wolf of ours plays the top of the night ranking, so we don't split again.
+                    ranking = analysis.get("werewolf_team_analysis", {}).get("nighttime_target_rankings", [])
+                    by_name = {f"Player{_action_seat(a)}": a for a in actions}
+                    lead_target = next((by_name[r["player"]] for r in ranking if r["player"] in by_name), None)
                 if lead_target is not None:
                     actions = [lead_target]
         elif role == "seer" and any((a.label or "").lower().startswith("investigate") for a in actions):
@@ -340,6 +346,7 @@ class LLMAgent:
                 seer_must_reveal=self._seer_must_reveal() if role == "seer" else None,
                 lead_wolf=min(set(allies) | {self._werewolf.me}) if role == "werewolf" and self._werewolf.me is not None else None,
                 protected_seers=sorted(self._seers_to_leave_alone_by_day()) if role == "werewolf" else [],
+                avoid_kill_targets=self._todays_doomed() if role == "werewolf" else [],
             )
             facts = analysis.get("facts", {})
             pending_ally = role == "werewolf" and any(s not in self._wolves_messaged for s in allies)
@@ -416,20 +423,29 @@ class LLMAgent:
         return {s for s, r in ww.public_claims.items()
                 if "seer" in r and s in ww.alive and s not in ww.fellow_wolves and s != ww.me and s not in leading}
 
-    def _named_kill_target(self, lead: int, actions: list[LegalAction]) -> LegalAction | None:
-        """The kill target the lead wolf named in its latest private message to a fellow
-        wolf (sent during the day just before this night), if it is a legal target."""
+    def _todays_doomed(self) -> list[int]:
+        """Today's two leading suspects, unless they claimed seer (a seer is always worth the kill)."""
+        ww = self._werewolf
+        leading = [int(p.replace("Player", "")) for p in list(ww.facts()["named_as_suspect_today"])[:2]]
+        return [s for s in leading if "seer" not in ww.public_claims.get(s, set())]
+
+    def _named_kill_target(self, lead: int, actions: list[LegalAction]) -> tuple[LegalAction | None, bool]:
+        """(the kill target the lead wolf named in its latest private message to a fellow wolf,
+        if still legal; whether the lead named anyone at all). Only messages from the day just
+        before this night count."""
         by_seat = {_action_seat(a): a for a in actions}
         night_day = self._werewolf.day or 0
+        named_any = False
         for entry in reversed(self._transcript):
             if entry.get("from") != f"Player{lead}" or entry.get("to") == "everyone":
                 continue
             if entry.get("day") is not None and entry["day"] < night_day - 1:
                 break
             for seat in re.findall(r"Player\s*(\d+)", entry.get("text", "")):
+                named_any = True
                 if int(seat) in by_seat:
-                    return by_seat[int(seat)]
-        return None
+                    return by_seat[int(seat)], True
+        return None, named_any
 
     # -- shared ---------------------------------------------------------------------
 
@@ -692,8 +708,10 @@ def _werewolf_message_choice(state: GameState, *, requests_left: int, role: str 
                              fellow_wolves: list[int], not_yet_messaged: list[int],
                              seer_may_reveal: bool = True, seer_must_reveal: dict | None = None,
                              lead_wolf: int | None = None,
-                             protected_seers: list[int] | None = None) -> Choice:
+                             protected_seers: list[int] | None = None,
+                             avoid_kill_targets: list[int] | None = None) -> Choice:
     protected_seers = protected_seers or []
+    avoid_kill_targets = avoid_kill_targets or []
     me = state.raw.get("your_position")
     players = [p["position"] for p in state.raw.get("players") or [] if isinstance(p, dict)
                and isinstance(p.get("position"), int)]
@@ -725,6 +743,15 @@ def _werewolf_message_choice(state: GameState, *, requests_left: int, role: str 
                 f"this message must be PRIVATE: set recipient to fellow wolf seat {not_yet_messaged[0]} and name "
                 "tonight's kill target. Public messages come after your allies know the target"
             )
+        if role == "werewolf" and lead_wolf == me and recipient in fellow_wolves and avoid_kill_targets:
+            named = [int(n) for n in re.findall(r"player\s*(\d+)", text, re.I)
+                     if int(n) not in fellow_wolves and int(n) != me]
+            if named and named[0] in avoid_kill_targets:
+                raise InvalidChoice(
+                    f"Player{named[0]} is one of today's leading suspects: the town will probably vote them out "
+                    "for you, and then tonight's agreed target is gone. Name a player the town trusts instead "
+                    "(see werewolf_team_analysis.nighttime_target_rankings)"
+                )
         if role == "seer" and seer_must_reveal:
             wolf_named = any(re.search(rf"\bplayer\s*{w}\b", text, re.I) for w in seer_must_reveal["wolves"])
             if recipient is not None or not (re.search(r"\b(?:i am|i'm)\s+(?:the |a )?seer\b", text, re.I) and wolf_named):
@@ -796,7 +823,10 @@ def _werewolf_message_choice(state: GameState, *, requests_left: int, role: str 
     if role == "werewolf" and fellow_wolves and lead_wolf is not None:
         instructions += (
             " You are the LEAD wolf: the first player you name in a private message to a fellow wolf becomes "
-            "tonight's kill for the whole team (code plays it), so name exactly one target and choose it well."
+            "tonight's kill for the whole team (code plays it), so name exactly one target and choose it well. "
+            "Never name one of today's leading suspects: the town will likely vote them out for you and the "
+            "plan is gone. Name a player the town trusts (a claimed seer first)."
+            + (f" Not allowed today: {', '.join('Player' + str(s) for s in avoid_kill_targets)}." if avoid_kill_targets else "")
             if lead_wolf == me else
             f" Player{lead_wolf} is the lead wolf and picks tonight's kill; code plays the target they name "
             "privately. Use your private message to suggest a target to them, or agree with theirs."
