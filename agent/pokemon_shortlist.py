@@ -47,6 +47,7 @@ HITS_ALLY_TOO = {"ALL_ADJACENT", "ALLADJACENT"}
 STAGE = {-6: 2 / 8, -5: 2 / 7, -4: 2 / 6, -3: 2 / 5, -2: 2 / 4, -1: 2 / 3, 0: 1, 1: 1.5, 2: 2, 3: 2.5, 4: 3, 5: 3.5, 6: 4}
 SHORTLIST_SIZE = 3
 PRANKSTER_TAILWIND = {'whimsicott', 'tornadus', 'tornadusincarnate'}
+FOE_INVESTMENT = 1.3  # threat estimates only: a trained attacker hits ~30% harder than base stats suggest
 # Moves that lower the user's own stats: fine for a KO, a cost when a steadier move does the same job.
 SELF_DROP = {'dracometeor': 10, 'overheat': 10, 'leafstorm': 10, 'makeitrain': 5, 'closecombat': 4,
              'headlongrush': 4, 'superpower': 5, 'armorcannon': 5}
@@ -82,6 +83,9 @@ def estimate_damage_pct(move: dict, attacker: dict, defender: dict, spread: bool
     d = _stat(defender, "def" if physical else "spd")
     stab = 1.5 if str(move.get("move_type", "")).upper() in [str(t).upper() for t in attacker.get("types") or []] else 1.0
     mult = effectiveness(move.get("move_type"), defender.get("types"))
+    if str(move.get("move_type", "")).upper() == "GROUND" and \
+            str(defender.get("ability") or "").lower().replace(" ", "") == "levitate":
+        mult = 0.0  # Levitate (Cresselia and others): immune to Ground moves
     damage = ((2 * 50 / 5 + 2) * bp * a / d / 50 + 2) * stab * mult * (0.75 if spread else 1.0) * 0.925  # avg roll
     max_hp = ((defender.get("base_stats") or {}).get("hp") or 80) + 75
     return 100.0 * damage / max_hp
@@ -194,7 +198,9 @@ class PokemonShortlist:
         from agent.pokemon_scouting import foe_moves  # lazy: scouting imports this module
         best, total, first = 0.0, 0.0, 0.0
         for f in foes.values():
-            hits = [estimate_damage_pct(m, f, mon, m['spread'] and len(foes) > 1) for m in foe_moves(f)]
+            # Opponents' attackers are trained (attack EVs, nature, boosting items): the untrained-stat
+            # estimate put Great Tusk's Headlong Rush at ~80% of Iron Hands' HP; it was a one-hit KO.
+            hits = [FOE_INVESTMENT * estimate_damage_pct(m, f, mon, m['spread'] and len(foes) > 1) for m in foe_moves(f)]
             top = max(hits or [0.0])
             best = max(best, top); total += top
             if not self._acts_before(mon, f): first = max(first, top)

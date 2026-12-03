@@ -422,3 +422,24 @@ def test_no_fake_out_discount_once_the_foe_has_been_in():
     action, state = make(["garchomp", "thundurus"], ["incineroar", "porygon2"], [["dragonclaw"], ["thunderbolt"]], version=2)
     choice = sl.doubles_choice(action, state)
     assert not any("Fake Out" in n for n in assessed(choice, 0, "dragonclaw")[0]["notes"])
+
+
+def test_levitate_is_immune_to_ground_moves():
+    cress = {"species": "cresselia", "ability": "levitate", "types": ["PSYCHIC"],
+             "base_stats": {"hp": 120, "atk": 70, "def": 110, "spa": 75, "spd": 120, "spe": 85}}
+    rush = {"move_id": "headlongrush", "base_power": 120, "category": "PHYSICAL", "move_type": "GROUND"}
+    assert estimate_damage_pct(rush, mon("landorus"), cress, False) == 0
+
+
+def test_great_tusk_threatens_a_full_hp_iron_hands_and_levitate_switch_scores():
+    # Test loss of a lead: full-HP Iron Hands was knocked out by Great Tusk's Headlong Rush before moving.
+    s = PokemonShortlist()
+    s._ours_tw = s._theirs_tw = s._trick_room = False
+    tusk = {"species": "greattusk", "types": ["GROUND", "FIGHTING"], "current_hp_fraction": 1.0,
+            "base_stats": {"hp": 115, "atk": 131, "def": 131, "spa": 53, "spd": 53, "spe": 87}}
+    best, _, first = s._threat(mon("ironhands"), {1: tusk})
+    assert first >= 100
+    cress = {"species": "cresselia", "ability": "levitate", "types": ["PSYCHIC"], "current_hp_fraction": 1.0,
+             "base_stats": {"hp": 120, "atk": 70, "def": 110, "spa": 75, "spd": 120, "spe": 85}}
+    value, notes = s._switch_value(mon("ironhands"), cress, {1: tusk})
+    assert value > 0
