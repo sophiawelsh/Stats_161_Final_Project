@@ -32,3 +32,16 @@ def test_preview_finds_answers_and_gaps():
 
 def test_every_pool_move_has_a_known_type():
     assert all(t.isupper() for t in MOVE_TYPES.values()) and len(MOVE_TYPES) >= 60
+
+
+def test_preview_shows_their_answers_to_our_team():
+    from agent.pokemon_scouting import CARD_MOVES
+    assert "closecombat" in CARD_MOVES["ironhands"]
+    obs = {"your_roster": [{"name": "Archaludon", "species": "archaludon", "types": ["STEEL", "DRAGON"],
+                            "moves": ["bodypress", "dracometeor", "flashcannon", "protect"]}],
+           "opponent_roster": [{"name": "Iron Hands", "species": "ironhands", "types": ["FIGHTING", "ELECTRIC"], "moves": []},
+                               {"name": "Garchomp", "species": "garchomp", "types": ["DRAGON", "GROUND"], "moves": []}]}
+    g = preview_guidance(obs)
+    hitters = g["their_super_effective_answers_to_ours"]["Archaludon"]
+    assert any(h.startswith("Iron Hands") for h in hitters) and any(h.startswith("Garchomp") for h in hitters)
+    assert g["our_most_threatened"] == []  # only 2 hitters: below the threshold of 3

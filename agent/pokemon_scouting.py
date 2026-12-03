@@ -47,6 +47,59 @@ MOVE_TYPES = {
 }
 
 
+# Every draft card is a fixed set, so an opponent's moves are known from its species even though
+# Team Preview does not show them (built from all 47 cards seen in our draft logs).
+CARD_MOVES: dict[str, list[str]] = {
+    "amoonguss": ['spore', 'ragepowder', 'pollenpuff', 'sludgebomb'],
+    "arcanine": ['flareblitz', 'extremespeed', 'snarl', 'protect'],
+    "archaludon": ['bodypress', 'dracometeor', 'flashcannon', 'protect'],
+    "basculegion": ['wavecrash', 'aquajet', 'liquidation', 'protect'],
+    "baxcalibur": ['iciclespear', 'glaiverush', 'iceshard', 'protect'],
+    "chiyu": ['heatwave', 'darkpulse', 'overheat', 'snarl'],
+    "chienpao": ['iciclecrash', 'sacredsword', 'suckerpunch', 'protect'],
+    "cresselia": ['icywind', 'moonblast', 'helpinghand', 'protect'],
+    "dondozo": ['wavecrash', 'earthquake', 'liquidation', 'protect'],
+    "dragonite": ['extremespeed', 'scaleshot', 'tailwind', 'protect'],
+    "fluttermane": ['moonblast', 'shadowball', 'icywind', 'protect'],
+    "garchomp": ['earthquake', 'rockslide', 'ironhead', 'protect'],
+    "gholdengo": ['makeitrain', 'shadowball', 'nastyplot', 'protect'],
+    "greattusk": ['headlongrush', 'closecombat', 'rockslide', 'protect'],
+    "grimmsnarl": ['lightscreen', 'reflect', 'spiritbreak', 'thunderwave'],
+    "gyarados": ['waterfall', 'earthquake', 'taunt', 'protect'],
+    "hatterene": ['trickroom', 'dazzlinggleam', 'psychic', 'mysticalfire'],
+    "incineroar": ['fakeout', 'knockoff', 'partingshot', 'flareblitz'],
+    "indeedeef": ['followme', 'helpinghand', 'dazzlinggleam', 'psychic'],
+    "ironbundle": ['freezedry', 'hydropump', 'encore', 'protect'],
+    "ironhands": ['fakeout', 'closecombat', 'wildcharge', 'drainpunch'],
+    "irontreads": ['earthquake', 'ironhead', 'highhorsepower', 'protect'],
+    "ironvaliant": ['moonblast', 'closecombat', 'thunderbolt', 'protect'],
+    "kingambit": ['suckerpunch', 'ironhead', 'kowtowcleave', 'protect'],
+    "klefki": ['reflect', 'lightscreen', 'dazzlinggleam', 'foulplay'],
+    "landorustherian": ['earthquake', 'rockslide', 'uturn', 'protect'],
+    "lucario": ['closecombat', 'bulletpunch', 'poisonjab', 'protect'],
+    "milotic": ['scald', 'icebeam', 'recover', 'protect'],
+    "pelipper": ['hurricane', 'weatherball', 'tailwind', 'protect'],
+    "porygon2": ['trickroom', 'triattack', 'icebeam', 'recover'],
+    "rillaboom": ['fakeout', 'woodhammer', 'grassyglide', 'uturn'],
+    "sableye": ['foulplay', 'fakeout', 'willowisp', 'taunt'],
+    "salamence": ['dracometeor', 'hurricane', 'tailwind', 'protect'],
+    "screamtail": ['dazzlinggleam', 'encore', 'wish', 'protect'],
+    "sneasler": ['fakeout', 'closecombat', 'direclaw', 'protect'],
+    "sylveon": ['hypervoice', 'shadowball', 'calmmind', 'protect'],
+    "talonflame": ['tailwind', 'bravebird', 'taunt', 'protect'],
+    "thundurus": ['thunderbolt', 'sludgebomb', 'taunt', 'protect'],
+    "tinglu": ['ruination', 'spikes', 'earthquake', 'protect'],
+    "torkoal": ['eruption', 'heatwave', 'yawn', 'protect'],
+    "tornadus": ['bleakwindstorm', 'taunt', 'tailwind', 'protect'],
+    "toxapex": ['liquidation', 'haze', 'toxic', 'protect'],
+    "tyranitar": ['rockslide', 'knockoff', 'lowkick', 'protect'],
+    "ursaluna": ['facade', 'headlongrush', 'earthquake', 'protect'],
+    "urshifurapidstrike": ['surgingstrikes', 'closecombat', 'aquajet', 'protect'],
+    "whimsicott": ['tailwind', 'moonblast', 'encore', 'lightscreen'],
+    "wochien": ['leechseed', 'foulplay', 'gigadrain', 'protect'],
+}
+
+
 def _key(name) -> str:
     return re.sub(r"[^a-z0-9]", "", str(name or "").lower())
 
@@ -98,5 +151,52 @@ def preview_guidance(obs: dict) -> dict:
         if (record(name) or {}).get("species") in TOP_THREATS:
             threats.append(name)
     roster_rates = {(m.get("name") or m.get("species")): (record(m.get("species")) or {}).get("tier", "unrated") for m in ours}
+    # The other direction: which of THEIR Pokémon hit each of ours super-effectively (their moves come
+    # from the fixed card sets). Yuzhe's agent drafts Iron Hands early and uses Close Combat most,
+    # which hits our favourite pick, Archaludon, for double damage.
+    their_answers, most_threatened = {}, []
+    for mon in ours:
+        name = mon.get("name") or mon.get("species")
+        hitters = []
+        for foe in theirs:
+            moves = CARD_MOVES.get(_key(foe.get("species") or foe.get("name")), [])
+            hits = [m for m in moves if MOVE_TYPES.get(m) and effectiveness(MOVE_TYPES[m], mon.get("types")) >= 2]
+            if hits:
+                hitters.append(f"{foe.get('name') or foe.get('species')} ({', '.join(hits)})")
+        their_answers[name] = hitters
+    # Two-way matchup score per Pokémon of ours. Counting only "who hits us hard" made the model bench
+    # Iron Hands and Tyranitar in a test loss, though they were our best answers to that team: offence
+    # (foes we hit super-effectively) and resistances to their attack types matter as much.
+    foe_types = {}
+    for foe in theirs:
+        for m in CARD_MOVES.get(_key(foe.get("species") or foe.get("name")), []):
+            if MOVE_TYPES.get(m) and MOVE_TYPES[m] != "NORMAL":
+                foe_types.setdefault(MOVE_TYPES[m], 0)
+                foe_types[MOVE_TYPES[m]] += 1
+    tier_bonus = {"A": 1.0, "B": 0.0, "C": -1.0}
+    matchup = {}
+    for mon in ours:
+        name = mon.get("name") or mon.get("species")
+        offence = sum(1 for hitters in answers.values() if any(h.startswith(f"{name} (") for h in hitters))
+        defence = len(their_answers[name])
+        # distinct attack types resisted (counting every move over-rated Steel types like Klefki)
+        resists = sum(1 for t in foe_types if effectiveness(t, mon.get("types")) < 1)
+        tier = (record(mon.get("species")) or {}).get("tier", "B")[0]
+        score = offence + 0.5 * resists - 0.8 * defence + tier_bonus.get(tier, 0.0)
+        matchup[name] = {"score": round(score, 1), "hits_super_effectively": offence,
+                         "resisted_enemy_attacks": resists, "hit_super_effectively_by": defence}
+    best_four = [n for n, _ in sorted(matchup.items(), key=lambda kv: -kv[1]["score"])[:4]]
+    ranked = sorted(their_answers.items(), key=lambda kv: -len(kv[1]))
+    most_threatened = [n for n, h in ranked if len(h) >= 3 and n not in best_four][:3]
+    attack_types: dict[str, set] = {}
+    for foe in theirs:
+        for m in CARD_MOVES.get(_key(foe.get("species") or foe.get("name")), []):
+            if MOVE_TYPES.get(m) and MOVE_TYPES[m] != "NORMAL":  # Normal is never super-effective
+                attack_types.setdefault(MOVE_TYPES[m], set()).add(foe.get("name") or foe.get("species"))
+    common_attack_types = {t: sorted(users) for t, users in attack_types.items() if len(users) >= 3}
     return {"super_effective_answers": answers, "no_super_effective_answer_to": gaps,
-            "opponent_top_threats": threats, "our_roster_scouted_tiers": roster_rates}
+            "opponent_top_threats": threats, "our_roster_scouted_tiers": roster_rates,
+            "their_super_effective_answers_to_ours": their_answers,
+            "our_most_threatened": most_threatened,
+            "matchup_scores": matchup, "suggested_bring": best_four,
+            "their_common_attack_types": common_attack_types}

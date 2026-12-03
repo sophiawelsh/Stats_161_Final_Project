@@ -266,3 +266,63 @@ def test_resisted_hits_are_noted():
     action, state = make(["ironhands", "thundurus"], ["landorus", "porygon2"], [["wildcharge"], ["thunderbolt"]])
     tb = assessed(sl.doubles_choice(action, state), 1, "thunderbolt")
     assert tb  # Landorus is immune (not 'resisted'); just make sure assessment runs
+
+
+def test_tailwind_and_trick_room_change_who_moves_first():
+    sl = PokemonShortlist()
+    fast, slow = mon("thundurus"), mon("incineroar")       # base speed 111 vs 60
+    sl._ours_tw = sl._theirs_tw = sl._trick_room = False
+    assert sl._acts_before(fast, slow)
+    sl._theirs_tw = True                                   # 111 vs 120: they now move first
+    assert not sl._acts_before(fast, slow)
+    sl._theirs_tw, sl._trick_room = False, True            # Trick Room: slower moves first
+    assert not sl._acts_before(fast, slow) and sl._acts_before(slow, fast)
+
+
+def test_opponent_tailwind_is_read_from_the_state_and_flagged():
+    sl = PokemonShortlist()
+    action, state = make(["thundurus", "ironhands"], ["incineroar", "porygon2"], [["thunderbolt"], ["drainpunch"]])
+    state.raw["observation"]["opponent_side_conditions"] = {"TAILWIND": 3}
+    choice = sl.doubles_choice(action, state)
+    assert sl._theirs_tw and "OPPONENT has Tailwind up" in choice.prompt["instructions"]
+
+
+def test_u_turn_is_flagged_and_costs_its_slot():
+    MOVES["uturn"] = ("BUG", "PHYSICAL", 70, "NORMAL")
+    MOVES["rockslide"] = ("ROCK", "PHYSICAL", 75, "ALL_ADJACENT_FOES")
+    sl = PokemonShortlist()
+    action, state = make(["landorus", "klefki" if "klefki" in MON else "thundurus"], ["incineroar", "porygon2"],
+                         [["uturn", "rockslide"], ["thunderbolt"]])
+    choice = sl.doubles_choice(action, state)
+    ut = assessed(choice, 0, "uturn")
+    assert ut and all(any("switches this Pokémon out" in n for n in a["notes"]) for a in ut)
+
+
+def test_tailwind_already_up_is_flagged():
+    MOVES["tailwind"] = ("FLYING", "STATUS", 0, "SELF")
+    sl = PokemonShortlist()
+    action, state = make(["thundurus", "ironhands"], ["incineroar", "porygon2"], [["tailwind", "thunderbolt"], ["drainpunch"]])
+    state.raw["observation"]["side_conditions"] = {"TAILWIND": 3}
+    choice = sl.doubles_choice(action, state)
+    assert any("already active" in n for a in assessed(choice, 0, "tailwind") for n in a["notes"])
+    assert top(choice)["slot_0"]["option"] != 0
+
+
+def test_prankster_tailwind_user_means_they_will_outspeed_us():
+    MON["whimsicott"] = {"types": ["GRASS", "FAIRY"], "base_stats": {"hp": 60, "atk": 67, "def": 85, "spa": 77, "spd": 75, "spe": 116}}
+    sl = PokemonShortlist()
+    action, state = make(["thundurus", "ironhands"], ["whimsicott", "incineroar"], [["thunderbolt"], ["drainpunch"]])
+    choice = sl.doubles_choice(action, state)
+    assert sl._expected_tw and "Prankster Tailwind user" in choice.prompt["instructions"]
+    assert not sl._acts_before(mon("thundurus"), mon("incineroar"))   # 111 vs 2x60
+
+
+def test_preview_matchup_keeps_tier_a_answers():
+    from agent.pokemon_scouting import preview_guidance
+    obs = {"your_roster": [{"name": "Iron Hands", "species": "ironhands", "types": ["FIGHTING", "ELECTRIC"],
+                            "moves": ["fakeout", "closecombat", "wildcharge", "drainpunch"]},
+                           {"name": "Indeedee", "species": "indeedeef", "types": ["PSYCHIC", "NORMAL"],
+                            "moves": ["followme", "psychic", "dazzlinggleam", "protect"]}],
+           "opponent_roster": [{"name": "Incineroar", "species": "incineroar", "types": ["FIRE", "DARK"], "moves": []}]}
+    g = preview_guidance(obs)
+    assert g["suggested_bring"][0] == "Iron Hands"   # hits Incineroar super-effectively; Indeedee is hit by Knock Off

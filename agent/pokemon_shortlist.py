@@ -46,6 +46,8 @@ SPREAD_TARGETS = {"ALL_ADJACENT_FOES", "ALL_ADJACENT", "ALLADJACENTFOES", "ALLAD
 HITS_ALLY_TOO = {"ALL_ADJACENT", "ALLADJACENT"}
 STAGE = {-6: 2 / 8, -5: 2 / 7, -4: 2 / 6, -3: 2 / 5, -2: 2 / 4, -1: 2 / 3, 0: 1, 1: 1.5, 2: 2, 3: 2.5, 4: 3, 5: 3.5, 6: 4}
 SHORTLIST_SIZE = 3
+PRANKSTER_TAILWIND = {'whimsicott', 'tornadus', 'tornadusincarnate'}
+PIVOT_MOVES = {'uturn', 'voltswitch', 'flipturn', 'partingshot', 'teleport', 'chillyreception'}
 ALLY_DAMAGE_LIMIT_PCT = 25.0  # a spread move may not hit our own partner harder than this unless it Protects
 
 
@@ -130,6 +132,12 @@ class PokemonShortlist:
             s=(slot.get('active') or {}).get('species'); pick=payload.get(f"slot_{slot.get('slot',i)}") or {}
             if s: self.last_move[s]=pick.get('move_id') if pick.get('type')=='move' else None
 
+    def _acts_before(self, mine, foe):
+        """Whether our Pokémon moves before this foe (same priority), counting Tailwind and Trick Room."""
+        a = speed(mine) * (2 if getattr(self, '_ours_tw', False) else 1)
+        b = speed(foe) * (2 if getattr(self, '_theirs_tw', False) else 1)
+        return a < b if getattr(self, '_trick_room', False) else a > b
+
     @staticmethod
     def _acting_chance(me, obs):
         """Chance our Pokémon acts at all this turn: confusion (hits itself 1/3 of the time) and
@@ -180,9 +188,17 @@ class PokemonShortlist:
                     if mid in SELF_GUARDS:
                         c['utility']+= 10 if hp(me)<40 else 4
                         if self.last_move.get(species) in SELF_GUARDS: c['utility']-=18; c['notes'].append('consecutive protection risk')
+                    if mid in PIVOT_MOVES:
+                        # U-turn and friends switch the user OUT after hitting: chip damage for a lost
+                        # position. In a test loss Landorus U-turned three turns running while Rock Slide
+                        # into a Flying foe ranked just below it.
+                        c['utility']-=15; c['notes'].append('switches this Pokémon out after hitting')
+                    if mid in ('tailwind','trickroom') and (
+                            (mid=='tailwind' and getattr(self,'_ours_tw',False)) or (mid=='trickroom' and getattr(self,'_trick_room',False))):
+                        c['utility']-=25; c['notes'].append('already active')
                     if mid in ('tailwind','trickroom','icywind','electroweb','thunderwave'):
-                        own=[speed(p) for p in obs.get('active_pokemon') or [] if isinstance(p,dict)]
-                        enemy=[speed(p) for p in foes.values()]
+                        own=[speed(p)*(2 if getattr(self,'_ours_tw',False) else 1) for p in obs.get('active_pokemon') or [] if isinstance(p,dict)]
+                        enemy=[speed(p)*(2 if getattr(self,'_theirs_tw',False) else 1) for p in foes.values()]
                         if own and enemy:
                             slower=sum(own)/len(own)<sum(enemy)/len(enemy)
                             if slower: c['utility']+=12
@@ -216,7 +232,7 @@ class PokemonShortlist:
                     if hit:
                         d=c['hits'][t]; total+=d
                         priority=c['info'].get('priority',PRIORITY.get(c['move'],0))
-                        if isinstance(priority,(int,float)) and (priority>0 or (priority==0 and speed(c['actor'])>speed(f))): before+=d
+                        if isinstance(priority,(int,float)) and (priority>0 or (priority==0 and self._acts_before(c['actor'],f))): before+=d
                 expected+=prob*min(h,total)
                 chance+=prob*(total>=h*1.05)
                 early+=prob*(before>=h*1.05)
@@ -246,6 +262,18 @@ class PokemonShortlist:
         template=copy.deepcopy(action.input['action']); slots=template.get('slots') or []
         # Preserve starter schema, option indices and legality checks.
         choice=starter_pokemon.doubles_choice(action,state)
+        # Speed modifiers on the field: Tailwind doubles a side's speed; Trick Room reverses the order.
+        # A test loss: their Tailwind was up, yet plans still assumed we moved first ("KO 100%").
+        self._ours_tw='TAILWIND' in (obs.get('side_conditions') or {})
+        self._theirs_tw='TAILWIND' in (obs.get('opponent_side_conditions') or {})
+        self._trick_room='TRICK_ROOM' in (obs.get('fields') or {})
+        # Whimsicott and Tornadus (Prankster) set Tailwind with priority, before anyone else moves. Two test
+        # losses opened exactly that way; expect it whenever one is active and their Tailwind isn't up yet.
+        their_active={''.join(ch for ch in str(p.get('species','')).lower() if ch.isalnum())
+                      for p in obs.get('opponent_active_pokemon') or [] if isinstance(p,dict) and hp(p)>0}
+        self._expected_tw = not self._theirs_tw and bool(their_active & PRANKSTER_TAILWIND)
+        if self._expected_tw:
+            self._theirs_tw = True
         foes={i+1:p for i,p in enumerate(obs.get('opponent_active_pokemon') or []) if isinstance(p,dict) and hp(p)>0}
         candidates=[self._candidates(s,obs,i,foes) for i,s in enumerate(slots)]
         ranked=[]
@@ -275,6 +303,15 @@ class PokemonShortlist:
                                          for i,(s,p,n,k) in enumerate(ranked[:8])]
         choice.prompt['target_assessments']={f"slot_{s.get('slot',i)}":[{'option':c['option'],'target':c['target'],'move':c['move'],'damage_pct':{t:round(d,1) for t,d in c['hits'].items()},'accuracy':c['accuracy'],'notes':c['notes']} for c in candidates[i]] for i,s in enumerate(slots)}
         choice.prompt['instructions']=str(choice.prompt.get('instructions',''))+' Joint rankings are advisory, not win probabilities. All original legal options remain available. Check field effects, abilities, speed order, Protect, switch-ins and uncertain damage. Use the exact original option indices and targets. Prefer a robust winning joint plan over the highest raw score. To play a ranked plan exactly, set "plan" to its number (1-8); slot_0 and slot_1 are then ignored. Otherwise set plan to null and fill both slots yourself. Hand-typed targets caused wrong targets in test games, so prefer "plan" when you agree with one.'
+        if getattr(self, '_expected_tw', False):
+            choice.prompt['instructions'] += (' The opponent has a Prankster Tailwind user active (Whimsicott/Tornadus): '
+                'expect Tailwind BEFORE anything else this turn, so their other Pokémon will outspeed yours. The KO '
+                'estimates already assume it. Protect anything their attacks can knock out, or remove the Tailwind '
+                'user if you can.')
+        elif self._theirs_tw and not self._ours_tw:
+            choice.prompt['instructions'] += (' The OPPONENT has Tailwind up: their Pokémon move before yours this turn '
+                '(the KO estimates already account for it). Prefer plans that survive their attacks: Protect a Pokémon '
+                'they can knock out, or hit with priority moves.')
         # "plan": pick a joint_rankings entry by number instead of retyping option/target numbers.
         choice.schema=copy.deepcopy(choice.schema)
         choice.schema['properties']['plan']={'type':['integer','null']}

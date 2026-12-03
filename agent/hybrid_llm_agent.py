@@ -167,6 +167,7 @@ class LLMAgent:
         self._round_ended = False
         self._wolves_messaged: set[int] = set()
         self._defended = False
+        self._my_targets_today: set[int] = set()
         self._rng = random.Random()
         self.decision_calls = 0
         self.message_calls = 0
@@ -322,6 +323,7 @@ class LLMAgent:
             self._round, self._round_requests, self._round_ended = state.state_version, 0, False
             self._wolves_messaged = set()
             self._defended = False
+            self._my_targets_today = set()
         is_werewolf = (context.game_type or "") == "werewolf"
         role = self._werewolf.my_role if is_werewolf else None
         budget = WOLF_MESSAGE_REQUESTS_PER_ROUND if role == "werewolf" else MESSAGE_REQUESTS_PER_ROUND
@@ -347,6 +349,8 @@ class LLMAgent:
                 lead_wolf=min(set(allies) | {self._werewolf.me}) if role == "werewolf" and self._werewolf.me is not None else None,
                 protected_seers=sorted(self._seers_to_leave_alone_by_day()) if role == "werewolf" else [],
                 avoid_kill_targets=self._todays_doomed() if role == "werewolf" else [],
+                accused_by_others=self._accused_by_others_today(),
+                my_targets_today=self._my_targets_today,
             )
             facts = analysis.get("facts", {})
             pending_ally = role == "werewolf" and any(s not in self._wolves_messaged for s in allies)
@@ -377,6 +381,9 @@ class LLMAgent:
             self._wolves_messaged.update(value.recipients)
         elif isinstance(value, SendMessage) and accused:
             self._defended = True  # a public message after being accused is our answer this round
+        if isinstance(value, SendMessage) and not value.recipients:
+            players = [p["position"] for p in state.raw.get("players") or [] if isinstance(p, dict)]
+            self._my_targets_today |= _accused_seats(value.content, players)
         if value is None:
             self._log("[llm] message: FALLBACK to ending the discussion round (no valid model answer in time)")
             value = TERMINATE_MESSAGING
@@ -422,6 +429,12 @@ class LLMAgent:
         leading = {int(p.replace("Player", "")) for p in list(ww.facts()["named_as_suspect_today"])[:2]}
         return {s for s, r in ww.public_claims.items()
                 if "seer" in r and s in ww.alive and s not in ww.fellow_wolves and s != ww.me and s not in leading}
+
+    def _accused_by_others_today(self) -> dict[int, int]:
+        """How many players other than us have publicly accused each seat today."""
+        ww = self._werewolf
+        today = ww.day_accusers.get(ww.day, {}) if ww.day is not None else {}
+        return {seat: len(accusers - {ww.me}) for seat, accusers in today.items()}
 
     def _todays_doomed(self) -> list[int]:
         """Today's two leading suspects, unless they claimed seer (a seer is always worth the kill)."""
@@ -574,6 +587,20 @@ def _add_pokemon_scouting(choice: Choice, state: GameState) -> None:
             names = ", ".join(scout["opponent_top_threats"])
             extra += (f" The opponent has {names}, the best performer(s) in scouting: bring at least one Pokémon "
                       f"listed under super_effective_answers for {names}.")
+        if scout.get("suggested_bring"):
+            extra += (f" scouting.matchup_scores rates each of your Pokémon against this team in both directions "
+                      f"(who we hit super-effectively, which of their attack types we resist, who hits us super-"
+                      f"effectively, scouted tier); its top four are {', '.join(scout['suggested_bring'])}. It counts "
+                      "types only (no damage), so weigh it with your own judgement, and never bench a tier-A "
+                      "Pokémon just because some opponents can hit it hard. Don't lead a Pokémon into an opponent "
+                      "that hits it super-effectively (in test losses Lucario and Klefki led into Incineroar's Flare "
+                      "Blitz and fell before moving).")
+        if scout["our_most_threatened"]:
+            extra += (f" {', '.join(scout['our_most_threatened'])} are hit super-effectively by three or more of their "
+                      "Pokémon; keep them in reserve if you bring them.")
+        for typ, users in scout.get("their_common_attack_types", {}).items():
+            extra += (f" {len(users)} of their Pokémon carry {typ} attacks ({', '.join(users)}): favour Pokémon that "
+                      f"resist or are immune to {typ}, and avoid bringing several that are weak to it.")
         if scout["no_super_effective_answer_to"]:
             extra += (f" You have no super-effective move against {', '.join(scout['no_super_effective_answer_to'])}:"
                       " bring your strongest neutral attackers for them.")
@@ -626,6 +653,18 @@ def _pushes_vote_on(text: str, seats: list[int]) -> int | None:
             if seat in targets and not _DEFEND.search(sentence):
                 return seat
     return None
+
+
+def _accused_seats(text: str, seats) -> set[int]:
+    """Seats a message accuses or calls to vote out (explicit vote/accusation, or a sentence naming
+    them with accusing words)."""
+    # Quoted words are someone else's (defences quote their accuser), so they don't count.
+    text = re.sub(r'"[^"]*"|“[^”]*”|(?<![A-Za-z])\'[^\']{3,}\'(?![A-Za-z])', " ", text)
+    found = set()
+    for seat in seats:
+        if _pushes_vote_on(text, [seat]) is not None or _attacks_on(text, [seat]) is not None:
+            found.add(seat)
+    return found
 
 
 def _attacks_on(text: str, seats: list[int]) -> int | None:
@@ -709,9 +748,13 @@ def _werewolf_message_choice(state: GameState, *, requests_left: int, role: str 
                              seer_may_reveal: bool = True, seer_must_reveal: dict | None = None,
                              lead_wolf: int | None = None,
                              protected_seers: list[int] | None = None,
-                             avoid_kill_targets: list[int] | None = None) -> Choice:
+                             avoid_kill_targets: list[int] | None = None,
+                             accused_by_others: dict[int, int] | None = None,
+                             my_targets_today: set[int] | None = None) -> Choice:
     protected_seers = protected_seers or []
     avoid_kill_targets = avoid_kill_targets or []
+    accused_by_others = accused_by_others or {}
+    my_targets_today = my_targets_today or set()
     me = state.raw.get("your_position")
     players = [p["position"] for p in state.raw.get("players") or [] if isinstance(p, dict)
                and isinstance(p.get("position"), int)]
@@ -766,6 +809,29 @@ def _werewolf_message_choice(state: GameState, *, requests_left: int, role: str 
                 "claims seer and the village is not close to losing: revealing now only makes you the next "
                 "target. Talk like a villager (votes, claims, contradictions) without mentioning your checks"
             )
+        if recipient is None and me is not None:
+            accused = _accused_seats(text, players)
+            if me in accused:
+                # A test-game wolf wrote "I suspect Player3 ... I will vote for Player3", i.e. itself.
+                raise InvalidChoice(
+                    f"this message accuses Player{me}, which is YOU. Never accuse or vote for yourself; "
+                    "speak in the first person about your own actions"
+                )
+            if role == "werewolf":
+                for t in sorted(accused - set(fellow_wolves)):
+                    if accused_by_others.get(t, 0) < 2:
+                        raise InvalidChoice(
+                            f"as a wolf, do not START a push: only {accused_by_others.get(t, 0)} other player(s) have "
+                            f"accused Player{t} today. The first accusers of an innocent are the first suspects once "
+                            "they are revealed (a test-game wolf was voted out for exactly this). Only join a push "
+                            "at least two others already made, or ask a question instead"
+                        )
+                    if my_targets_today and t not in my_targets_today:
+                        raise InvalidChoice(
+                            f"as a wolf, stick to one target a day: you already accused "
+                            f"{', '.join('Player' + str(s) for s in sorted(my_targets_today))} today. Accusing several "
+                            "players without evidence looks like a wolf pointing fingers"
+                        )
         if recipient is None and role == "werewolf" and fellow_wolves:
             pushed = _pushes_vote_on(text, fellow_wolves)
             if pushed is not None:

@@ -73,7 +73,7 @@ def test_fallback_never_abstains_or_picks_a_fellow_wolf():
 
 def test_wolf_public_leak_is_rejected_and_rewritten():
     leak = {"decision": "send", "message": "Let's stay under the radar and aim for a village player.", "recipient": None}
-    clean = {"decision": "send", "message": "Player7 voted to eliminate a villager yesterday. Why, Player7?", "recipient": None}
+    clean = {"decision": "send", "message": "Let's hear from everyone before we decide on a vote.", "recipient": None}
     provider = ScriptedProvider(leak, clean)
     agent = h.LLMAgent(provider, log=lambda *_: None)
     # Both allies are dead, so no private message is required first; only the leak check applies.
@@ -347,7 +347,7 @@ def test_wolf_may_join_once_the_town_piles_on_the_seer():
 
 def test_wolf_public_attack_on_the_seer_is_refused_but_reporting_it_is_fine():
     attack = {"decision": "send", "message": "Player7 is lying about being the seer. Vote Player7 out.", "recipient": None}
-    report = {"decision": "send", "message": "Player7 says Player3 is a wolf; let's hear Player3 first.", "recipient": None}
+    report = {"decision": "send", "message": "Player7 claims to be the seer; let's hear more before deciding.", "recipient": None}
     provider = ScriptedProvider(attack, report)
     agent = h.LLMAgent(provider, log=lambda *_: None)
     agent._wolves_messaged = {4, 9}  # allies already messaged this round
@@ -456,3 +456,45 @@ def test_if_the_named_target_died_wolves_play_the_top_ranked_target():
     top = agent._werewolf.update(st, Ctx())["werewolf_team_analysis"]["nighttime_target_rankings"][0]["player"]
     assert result.action.label == f"Kill {top}"
     assert provider.prompts == []
+
+
+def test_nobody_may_accuse_their_own_seat_but_quoting_an_accuser_is_fine():
+    self_accuse = {"decision": "send", "message": "I suspect Player3 due to their repeated accusations. I will vote for Player3 today.", "recipient": None}
+    quote = {"decision": "send", "message": 'Player6 said "I\'m voting for Player3". I voted with the town on day 1.', "recipient": None}
+    provider = ScriptedProvider(self_accuse, quote)
+    agent = h.LLMAgent(provider, log=lambda *_: None)
+    st = make_state(me=3, observation="Your role: VILLAGER", legal=[], day=2)
+    st.phase = "messaging"
+    assert agent.choose_message(st, Ctx(seat=3)).content == quote["message"]
+
+
+def test_wolf_may_join_but_not_start_a_push():
+    start = {"decision": "send", "message": "I'm voting for Player0 because they have not participated at all.", "recipient": None}
+    question = {"decision": "send", "message": "Player0, what do you think about today's vote?", "recipient": None}
+    provider = ScriptedProvider(start, question)
+    agent = h.LLMAgent(provider, log=lambda *_: None)
+    agent._wolves_messaged = {4, 9}
+    st = make_state(me=2, observation=WOLF_OBS, legal=[], day=1); st.phase = "messaging"
+    agent._round = st.state_version
+    assert agent.choose_message(st, Ctx()).content == question["message"]   # nobody accused Player0 yet
+    # once two others push Player0, joining is allowed
+    joined = {"decision": "send", "message": "I'm voting for Player0 too, their silence worries me.", "recipient": None}
+    agent2 = h.LLMAgent(ScriptedProvider(joined), log=lambda *_: None)
+    agent2._wolves_messaged = {4, 9}
+    msgs = [(s, [], "I'm voting for Player0.") for s in (5, 7)]
+    st2 = make_state(me=2, observation=WOLF_OBS, legal=[], day=1, messages=msgs); st2.phase = "messaging"
+    agent2._round = st2.state_version
+    assert agent2.choose_message(st2, Ctx()).content == joined["message"]
+
+
+def test_wolf_sticks_to_one_target_a_day():
+    msgs = [(s, [], "I'm voting for Player0.") for s in (5, 7)] + [(s, [], "I'm voting for Player1.") for s in (8, 11)]
+    first = {"decision": "send", "message": "I'm voting for Player0 too.", "recipient": None}
+    second = {"decision": "send", "message": "I'm also voting for Player1.", "recipient": None}
+    other = {"decision": "send", "message": "Let's settle on one name.", "recipient": None}
+    agent = h.LLMAgent(ScriptedProvider(first, second, other), log=lambda *_: None)
+    agent._wolves_messaged = {4, 9}
+    st = make_state(me=2, observation=WOLF_OBS, legal=[], day=1, messages=msgs); st.phase = "messaging"
+    agent._round = st.state_version
+    assert agent.choose_message(st, Ctx()).content == first["message"]
+    assert agent.choose_message(st, Ctx()).content == other["message"]     # second target refused
