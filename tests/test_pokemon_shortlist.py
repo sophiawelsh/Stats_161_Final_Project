@@ -393,3 +393,32 @@ def test_protect_the_slot_that_would_faint_before_moving():
     choice = PokemonShortlist().doubles_choice(action, state)
     assert top(choice)["slot_0"]["option"] == 1
     assert any("knocked out before moving" in n for a in assessed(choice, 0, "protect") for n in a.get("notes", []))
+
+
+def test_body_press_uses_defense_and_foul_play_uses_the_targets_attack():
+    wall = {"types": ["STEEL", "DRAGON"], "base_stats": {"hp": 90, "atk": 50, "def": 230, "spa": 125, "spd": 65, "spe": 85}}
+    target = mon("incineroar")
+    press = {"move_id": "bodypress", "base_power": 80, "category": "PHYSICAL", "move_type": "FIGHTING"}
+    punch = {**press, "move_id": "drainpunch"}
+    assert estimate_damage_pct(press, wall, target, False) > 3 * estimate_damage_pct(punch, wall, target, False)
+    foul = {"move_id": "foulplay", "base_power": 95, "category": "PHYSICAL", "move_type": "DARK"}
+    weak = {**wall, "base_stats": {**wall["base_stats"], "atk": 10}}
+    assert estimate_damage_pct(foul, weak, mon("ironhands"), False) == estimate_damage_pct(foul, wall, mon("ironhands"), False)
+
+
+def test_a_fresh_fake_out_foe_discounts_our_attacks_and_favours_protect():
+    action, state = make(["garchomp", "thundurus"], ["incineroar", "porygon2"],
+                         [["dragonclaw", "protect"], ["thunderbolt"]])
+    choice = PokemonShortlist().doubles_choice(action, state)
+    claw = assessed(choice, 0, "dragonclaw")[0]
+    assert any("Fake Out" in n for n in claw["notes"])
+    assert any("blocks the expected Fake Out" in n for n in assessed(choice, 0, "protect")[0]["notes"])
+
+
+def test_no_fake_out_discount_once_the_foe_has_been_in():
+    sl = PokemonShortlist()
+    action, state = make(["garchomp", "thundurus"], ["incineroar", "porygon2"], [["dragonclaw"], ["thunderbolt"]], version=1)
+    sl.doubles_choice(action, state)
+    action, state = make(["garchomp", "thundurus"], ["incineroar", "porygon2"], [["dragonclaw"], ["thunderbolt"]], version=2)
+    choice = sl.doubles_choice(action, state)
+    assert not any("Fake Out" in n for n in assessed(choice, 0, "dragonclaw")[0]["notes"])

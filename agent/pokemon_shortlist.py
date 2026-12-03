@@ -47,6 +47,9 @@ HITS_ALLY_TOO = {"ALL_ADJACENT", "ALLADJACENT"}
 STAGE = {-6: 2 / 8, -5: 2 / 7, -4: 2 / 6, -3: 2 / 5, -2: 2 / 4, -1: 2 / 3, 0: 1, 1: 1.5, 2: 2, 3: 2.5, 4: 3, 5: 3.5, 6: 4}
 SHORTLIST_SIZE = 3
 PRANKSTER_TAILWIND = {'whimsicott', 'tornadus', 'tornadusincarnate'}
+# Moves that lower the user's own stats: fine for a KO, a cost when a steadier move does the same job.
+SELF_DROP = {'dracometeor': 10, 'overheat': 10, 'leafstorm': 10, 'makeitrain': 5, 'closecombat': 4,
+             'headlongrush': 4, 'superpower': 5, 'armorcannon': 5}
 PIVOT_MOVES = {'uturn', 'voltswitch', 'flipturn', 'partingshot', 'teleport', 'chillyreception'}
 ALLY_DAMAGE_LIMIT_PCT = 25.0  # a spread move may not hit our own partner harder than this unless it Protects
 
@@ -71,7 +74,11 @@ def estimate_damage_pct(move: dict, attacker: dict, defender: dict, spread: bool
     if not bp:
         return 0.0
     physical = str(move.get("category", "")).upper() == "PHYSICAL"
-    a = _stat(attacker, "atk" if physical else "spa")
+    mid = str(move.get("move_id") or move.get("id") or "").lower()
+    # Body Press uses the user's Defense, Foul Play the TARGET's Attack. With Attack used instead,
+    # Archaludon's Body Press (230 base Def) was scored at well under half its real damage.
+    a = (_stat(attacker, "def") if mid == "bodypress" else _stat(defender, "atk") if mid == "foulplay"
+         else _stat(attacker, "atk" if physical else "spa"))
     d = _stat(defender, "def" if physical else "spd")
     stab = 1.5 if str(move.get("move_type", "")).upper() in [str(t).upper() for t in attacker.get("types") or []] else 1.0
     mult = effectiveness(move.get("move_type"), defender.get("types"))
@@ -114,6 +121,8 @@ class PokemonShortlist:
         self.turns_on_field = {}
         self.last_move = {}
         self._last_active = set()
+        self.foe_turns = {}
+        self._last_foes = set()
         self._seen_version = None
 
     def _update(self,state,obs):
@@ -125,6 +134,10 @@ class PokemonShortlist:
             self.turns_on_field[s] = self.turns_on_field.get(s,-1)+1 if s in self._last_active else 0
             if s not in self._last_active: self.last_move.pop(s,None)
         self._last_active = active
+        foes = {p.get('species') for p in obs.get('opponent_active_pokemon') or [] if isinstance(p,dict)}
+        for s in foes:
+            self.foe_turns[s] = self.foe_turns.get(s,-1)+1 if s in self._last_foes else 0
+        self._last_foes = foes
 
     def record(self,payload,slots):
         if not isinstance(payload,dict): return
@@ -221,6 +234,14 @@ class PokemonShortlist:
         # without this, a dying slow attacker's move still counted in full and switching never ranked.
         _, _, hit_first = self._threat(me, foes) if foes else (0, 0, 0)
         faint_first = hit_first >= hp(me) > 0
+        # A foe that has just come in with Fake Out will usually flinch one of our two slots (turn 1 of a
+        # test game: Incineroar's Fake Out stopped Archaludon while the plan counted its attack in full).
+        # Ghost types are immune; Protect (priority +4) goes first and blocks it.
+        from agent.pokemon_scouting import CARD_MOVES
+        key=lambda v:''.join(ch for ch in str(v or '').lower() if ch.isalnum())
+        foe_fakeout = 'GHOST' not in [str(t).upper() for t in me.get('types') or []] and any(
+            'fakeout' in CARD_MOVES.get(key(f.get('species')), []) and self.foe_turns.get(f.get('species'),0)==0
+            for f in foes.values())
         result=[]
         for i,o in enumerate(slot.get('options') or []):
             mid=o.get('move_id'); kind=o.get('type'); info={**moves.get(mid,{}),**o}
@@ -231,6 +252,10 @@ class PokemonShortlist:
                     prio=info.get('priority',PRIORITY.get(mid,0))
                     if faint_first and not (isinstance(prio,(int,float)) and prio>0):
                         c['accuracy']*=.35; c['notes'].append(f'faster foes can likely knock it out first (~{hit_first:.0f}% vs {hp(me):.0f}% HP)')
+                    if foe_fakeout and not (isinstance(prio,(int,float)) and prio>3):
+                        c['accuracy']*=.6; c['notes'].append('a foe can Fake Out this turn: ~40% chance this slot flinches')
+                    if mid in SELF_DROP:
+                        c['utility']-=SELF_DROP[mid]; c['notes'].append('lowers its own stats')
                     cls=str(info.get('target','')).upper().replace('-','_'); spread=cls in SPREAD_TARGETS
                     c['ally_hit']=cls in HITS_ALLY_TOO
                     c['spread']=spread
@@ -247,6 +272,7 @@ class PokemonShortlist:
                     elif mid=='fakeout': c['utility']+=12 if c['hits'].get(t,0)>0 else 0
                     if mid in SELF_GUARDS:
                         c['utility']+= 10 if hp(me)<40 else 4
+                        if foe_fakeout: c['utility']+=4; c['notes'].append('Protect blocks the expected Fake Out')
                         # VGC basics: Protect the slot that is about to be knocked out (often double-targeted)
                         # while the partner attacks freely, and use Protect to burn turns of the opponent's Tailwind.
                         if faint_first:
