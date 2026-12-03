@@ -450,11 +450,12 @@ class WerewolfInference:
                 result[seat] = {"role": info["role"], "day": day, "pushers": pushers[:FIRST_PUSHERS]}
         return result
 
-    def _named_today(self) -> dict:
-        """Living players publicly named as a suspect in today's discussion, most
-        accusers first: {PlayerN: [accusers]}. Votes that follow the leader
+    def _named_today(self, day: int | None = None) -> dict:
+        """Living players publicly named as a suspect in today's discussion (or the given
+        day's), most accusers first: {PlayerN: [accusers]}. Votes that follow the leader
         don't split into a tie (a tie eliminates nobody)."""
-        today = self.day_accusers.get(self.day, {}) if self.day is not None else {}
+        day = self.day if day is None else day
+        today = self.day_accusers.get(day, {}) if day is not None else {}
         ranked = sorted(
             ((t, a) for t, a in today.items() if t in self.alive and a),
             key=lambda kv: (-len(kv[1]), kv[0]),
@@ -613,14 +614,23 @@ class WerewolfInference:
             score = 100 * (
                 0.30 * min(1.0, seer_p * 3 + claimed_seer)
                 + 0.25 * min(1.0, len(accused_wolves) / max(len(wolves), 1))
-                + 0.20 * vote_share
-                + 0.15 * influence
-                + 0.10 * (1 - suspected_by_town)  # a suspected villager may be voted out by the town for free
+                + 0.15 * vote_share
+                + 0.10 * influence
+                + 0.20 * (1 - suspected_by_town)  # kill the trusted; the town may vote out its suspects for free
             )
+            # Today's leading suspects will probably be voted out by the town anyway; killing one wastes
+            # the night and turns suspicion onto whoever accused them. (A claimed seer is still worth it.)
+            # At night the day counter has already advanced: use the discussion that just ended.
+            named = self._named_today() or (self._named_today(self.day - 1) if self.day else {})
+            leading_suspect = f"Player{p}" in list(named)[:2]
+            if leading_suspect and not claimed_seer:
+                score *= 0.5
             result.append({
                 "player": f"Player{p}", "threat_score": round(score, 1), "claimed_seer": claimed_seer,
                 "accused_your_team": [f"Player{t}" for t in sorted(accused_wolves)],
                 "voted_for_your_team_share": round(vote_share, 2), "town_suspicion": round(suspected_by_town, 2),
+                **({"note": "a leading suspect today: the town may vote them out for you"}
+                   if leading_suspect and not claimed_seer else {}),
             })
         return sorted(result, key=lambda x: -x["threat_score"])
 

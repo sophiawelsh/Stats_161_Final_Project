@@ -321,3 +321,22 @@ def test_endgame_flag():
     dead += [(2, "wolf", 2, "vote"), (10, "wolf", 3, "vote")]
     a = WerewolfInference().update(make_state(me=0, observation="Your role: VILLAGER", alive=alive, dead=dead, day=6), Ctx(0))
     assert a["facts"]["wolves_alive"] == 1 and a["facts"]["endgame"] is True
+
+
+def test_wolves_prefer_killing_a_trusted_player_over_the_towns_suspect():
+    # Day 1: several villagers accuse Player6. At night 2 the wolves (2, 4, 9) pick a kill.
+    from types import SimpleNamespace
+    obs = "=== Werewolf ===\nYour role: WOLF\nYour fellow wolves: Player4, Player9\n"
+    inf = WerewolfInference()
+    inf.observe(make_state(me=2, observation=obs, day=1))
+    inf.day = 1
+    for i, sender in enumerate((1, 3, 5)):
+        inf._ingest_message(SimpleNamespace(index=i, type="chat", sender=sender, recipients=[],
+                                            content="I'm voting for Player6."))
+    kills = [(i, f"Kill Player{i}") for i in range(N) if i not in (2, 4, 9)]
+    a = inf.update(make_state(me=2, observation=obs, day=2, phase="night_wolf", legal=kills), Ctx(2))
+    ranking = a["werewolf_team_analysis"]["nighttime_target_rankings"]
+    order = [r["player"] for r in ranking]
+    p6 = next(r for r in ranking if r["player"] == "Player6")
+    assert "may vote them out for you" in p6.get("note", "")
+    assert order.index("Player6") > order.index("Player7")  # an untouched, trusted player ranks higher
