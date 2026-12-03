@@ -47,6 +47,8 @@ HITS_ALLY_TOO = {"ALL_ADJACENT", "ALLADJACENT"}
 STAGE = {-6: 2 / 8, -5: 2 / 7, -4: 2 / 6, -3: 2 / 5, -2: 2 / 4, -1: 2 / 3, 0: 1, 1: 1.5, 2: 2, 3: 2.5, 4: 3, 5: 3.5, 6: 4}
 SHORTLIST_SIZE = 3
 PRANKSTER_TAILWIND = {'whimsicott', 'tornadus', 'tornadusincarnate'}
+# Always critical: a test loss's Landorus was rated ~25% to be KO'd by Urshifu's Surging Strikes; one hit did it.
+ALWAYS_CRIT = {'surgingstrikes', 'wickedblow', 'flowertrick', 'stormthrow', 'frostbreath'}
 FOE_INVESTMENT = 1.3  # threat estimates only: a trained attacker hits ~30% harder than base stats suggest
 # Moves that lower the user's own stats: fine for a KO, a cost when a steadier move does the same job.
 SELF_DROP = {'dracometeor': 10, 'overheat': 10, 'leafstorm': 10, 'makeitrain': 5, 'closecombat': 4,
@@ -87,6 +89,8 @@ def estimate_damage_pct(move: dict, attacker: dict, defender: dict, spread: bool
             str(defender.get("ability") or "").lower().replace(" ", "") == "levitate":
         mult = 0.0  # Levitate (Cresselia and others): immune to Ground moves
     damage = ((2 * 50 / 5 + 2) * bp * a / d / 50 + 2) * stab * mult * (0.75 if spread else 1.0) * 0.925  # avg roll
+    if mid in ALWAYS_CRIT:
+        damage *= 1.5  # Surging Strikes, Wicked Blow, Flower Trick always land a critical hit
     max_hp = ((defender.get("base_stats") or {}).get("hp") or 80) + 75
     return 100.0 * damage / max_hp
 

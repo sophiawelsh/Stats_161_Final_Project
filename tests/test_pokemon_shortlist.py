@@ -443,3 +443,10 @@ def test_great_tusk_threatens_a_full_hp_iron_hands_and_levitate_switch_scores():
              "base_stats": {"hp": 120, "atk": 70, "def": 110, "spa": 75, "spd": 120, "spe": 85}}
     value, notes = s._switch_value(mon("ironhands"), cress, {1: tusk})
     assert value > 0
+
+
+def test_surging_strikes_always_crits():
+    base = {"base_power": 75, "category": "PHYSICAL", "move_type": "WATER"}
+    crit = estimate_damage_pct({**base, "move_id": "surgingstrikes"}, mon("garchomp"), mon("landorus"), False)
+    plain = estimate_damage_pct({**base, "move_id": "waterfall"}, mon("garchomp"), mon("landorus"), False)
+    assert abs(crit / plain - 1.5) < 0.01

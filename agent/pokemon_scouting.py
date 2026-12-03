@@ -117,6 +117,87 @@ def record(species) -> dict | None:
     return {"species": name, "scouted_record": f"{w}/{n} won", "win_rate": round(rate, 2), "tier": tier}
 
 
+# Types of every card in the pool. Draft cards don't carry types; the counter-draft check needs them.
+CARD_TYPES: dict[str, list[str]] = {
+    "amoonguss": ["GRASS", "POISON"], "arcanine": ["FIRE"], "archaludon": ["STEEL", "DRAGON"],
+    "basculegion": ["WATER", "GHOST"], "baxcalibur": ["DRAGON", "ICE"], "chienpao": ["DARK", "ICE"],
+    "chiyu": ["DARK", "FIRE"], "cresselia": ["PSYCHIC"], "dondozo": ["WATER"], "dragonite": ["DRAGON", "FLYING"],
+    "fluttermane": ["GHOST", "FAIRY"], "garchomp": ["DRAGON", "GROUND"], "gholdengo": ["STEEL", "GHOST"],
+    "greattusk": ["GROUND", "FIGHTING"], "grimmsnarl": ["DARK", "FAIRY"], "gyarados": ["WATER", "FLYING"],
+    "hatterene": ["PSYCHIC", "FAIRY"], "incineroar": ["FIRE", "DARK"], "indeedeef": ["PSYCHIC", "NORMAL"],
+    "ironbundle": ["ICE", "WATER"], "ironhands": ["FIGHTING", "ELECTRIC"], "irontreads": ["GROUND", "STEEL"],
+    "ironvaliant": ["FAIRY", "FIGHTING"], "kingambit": ["DARK", "STEEL"], "klefki": ["STEEL", "FAIRY"],
+    "landorustherian": ["GROUND", "FLYING"], "lucario": ["FIGHTING", "STEEL"], "milotic": ["WATER"],
+    "pelipper": ["WATER", "FLYING"], "porygon2": ["NORMAL"], "rillaboom": ["GRASS"], "sableye": ["DARK", "GHOST"],
+    "salamence": ["DRAGON", "FLYING"], "screamtail": ["FAIRY", "PSYCHIC"], "sneasler": ["FIGHTING", "POISON"],
+    "sylveon": ["FAIRY"], "talonflame": ["FIRE", "FLYING"], "thundurus": ["ELECTRIC", "FLYING"],
+    "tinglu": ["DARK", "GROUND"], "torkoal": ["FIRE"], "tornadus": ["FLYING"], "toxapex": ["POISON", "WATER"],
+    "tyranitar": ["ROCK", "DARK"], "ursaluna": ["GROUND", "NORMAL"], "urshifurapidstrike": ["FIGHTING", "WATER"],
+    "whimsicott": ["GRASS", "FAIRY"], "wochien": ["DARK", "GRASS"],
+}
+# Cards whose job is support rather than damage (screens, Trick Room, redirection, Tailwind, Spore...).
+SUPPORT_CARDS = {"klefki", "grimmsnarl", "porygon2", "cresselia", "tornadus", "whimsicott", "amoonguss",
+                 "indeedeef", "pelipper", "torkoal", "sableye", "hatterene", "toxapex", "dondozo", "screamtail"}
+_LEVITATE = {"cresselia"}
+
+
+def _hits_hard(attacker: str, defender: str) -> list[str]:
+    """attacker's damaging card moves that hit defender super-effectively."""
+    types = CARD_TYPES.get(defender)
+    if not types:
+        return []
+    out = []
+    for m in CARD_MOVES.get(attacker, []):
+        t = MOVE_TYPES.get(m)
+        if not t or m not in MOVE_DATA:
+            continue
+        mult = 0.0 if (t == "GROUND" and defender in _LEVITATE) else effectiveness(t, types)
+        if mult >= 2:
+            out.append(m)
+    return out
+
+
+def _walls(defender: str, attacker: str) -> bool:
+    """defender resists or is immune to every damaging card move of attacker's STAB types."""
+    types = CARD_TYPES.get(defender)
+    atk_types = set(CARD_TYPES.get(attacker, []))
+    stab = [MOVE_TYPES[m] for m in CARD_MOVES.get(attacker, []) if m in MOVE_DATA and MOVE_TYPES.get(m) in atk_types]
+    if not types or not stab:
+        return False
+    return all((0.0 if (t == "GROUND" and defender in _LEVITATE) else effectiveness(t, types)) < 1 for t in stab)
+
+
+def counter_draft(obs: dict) -> dict:
+    """Score each available card against the opponent's picks so far, and say what our roster lacks.
+    A test loss: the opponent named, with nearly every pick, how it beat one of ours (Gholdengo
+    "immune to the Fighting type of their Iron Hands", Thundurus "immune to the Ground type of their
+    Landorus"), while we drafted four support cards around two attackers."""
+    me = obs.get("current_seat")
+    rosters = obs.get("rosters") or {}
+    ours = [_key(c.get("species")) for c in rosters.get(me, [])] if isinstance(rosters, dict) else []
+    theirs = [_key(c.get("species")) for seat, cards in (rosters.items() if isinstance(rosters, dict) else [])
+              if seat != me for c in cards]
+    rows = []
+    for c in obs.get("available_cards") or []:
+        k = _key(c.get("species"))
+        beats = [f"{t}" for t in theirs if _hits_hard(k, t)]
+        walls = [t for t in theirs if _walls(k, t)]
+        beaten_by = [t for t in theirs if _hits_hard(t, k)]
+        # Cards that answer what WE picked are what the opponent wants next: taking one also denies it.
+        denies = [o for o in ours if _hits_hard(k, o) or _walls(k, o)]
+        score = 1.0 * len(beats) + 0.7 * len(walls) - 0.8 * len(beaten_by) + 0.4 * len(denies)
+        rows.append({"species": c.get("species"), "counter_score": round(score, 1),
+                     "hits_their_picks_super_effectively": beats, "walls_their_picks": walls,
+                     "their_picks_that_hit_it_super_effectively": beaten_by,
+                     "denies_an_answer_to_our": denies, "role": "support" if k in SUPPORT_CARDS else "attacker"})
+    rows.sort(key=lambda r: -r["counter_score"])
+    attackers = sum(1 for o in ours if o not in SUPPORT_CARDS)
+    needs = []
+    if len(ours) >= 2 and attackers < max(2, (len(ours) + 2) // 2):
+        needs.append(f"only {attackers} attacker(s) among {len(ours)} picks: take a damage dealer next")
+    return {"vs_opponent_picks": rows[:8], "our_roster_needs": needs}
+
+
 def draft_guidance(obs: dict) -> dict:
     """Scouted tier for every card still available, plus which top threats are in the pool."""
     cards = obs.get("available_cards") or []
@@ -127,7 +208,7 @@ def draft_guidance(obs: dict) -> dict:
                       **({"tier": r["tier"], "scouted_record": r["scouted_record"]} if r else {"tier": "unrated"})})
     rated.sort(key=lambda x: -(record(x["species"]) or {"win_rate": 0.5})["win_rate"])
     threats = [c["species"] for c in cards if (record(c.get("species")) or {}).get("species") in TOP_THREATS]
-    return {"available_cards_by_scouted_win_rate": rated, "top_threats_in_pool": threats}
+    return {"available_cards_by_scouted_win_rate": rated, "top_threats_in_pool": threats, **counter_draft(obs)}
 
 
 def preview_guidance(obs: dict) -> dict:

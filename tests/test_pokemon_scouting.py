@@ -45,3 +45,20 @@ def test_preview_shows_their_answers_to_our_team():
     hitters = g["their_super_effective_answers_to_ours"]["Archaludon"]
     assert any(h.startswith("Iron Hands") for h in hitters) and any(h.startswith("Garchomp") for h in hitters)
     assert g["our_most_threatened"] == []  # only 2 hitters: below the threshold of 3
+
+
+def test_counter_draft_ranks_cards_that_beat_the_opponents_picks():
+    from agent.pokemon_scouting import counter_draft
+    obs = {"current_seat": "me",
+           "rosters": {"me": [{"species": "Iron Hands"}, {"species": "Klefki"}, {"species": "Porygon2"}],
+                       "them": [{"species": "Incineroar"}, {"species": "Urshifu-Rapid-Strike"}]},
+           "available_cards": [{"species": "Iron Valiant"}, {"species": "Cresselia"}, {"species": "Tornadus"}]}
+    r = counter_draft(obs)
+    assert r["vs_opponent_picks"][0]["species"] == "Iron Valiant"
+    assert set(r["vs_opponent_picks"][0]["hits_their_picks_super_effectively"]) == {"incineroar", "urshifurapidstrike"}
+    assert r["our_roster_needs"] and "attacker" in r["our_roster_needs"][0]
+
+
+def test_levitate_card_is_not_hit_by_ground():
+    from agent.pokemon_scouting import _hits_hard
+    assert _hits_hard("greattusk", "cresselia") == []
