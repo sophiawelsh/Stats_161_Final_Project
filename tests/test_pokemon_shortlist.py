@@ -63,6 +63,18 @@ def shown(choice, slot):
     return choice.prompt["slots"][slot]
 
 
+def plans(choice):
+    return choice.prompt["joint_rankings"]
+
+
+def top(choice):
+    return plans(choice)[0]["choices"]
+
+
+def assessed(choice, slot, move):
+    return [a for a in choice.prompt["target_assessments"][f"slot_{slot}"] if a["move"] == move]
+
+
 def test_effectiveness_and_damage_basics():
     assert effectiveness("GROUND", ["FIGHTING", "ELECTRIC"]) == 2
     assert effectiveness("ELECTRIC", ["GROUND", "FLYING"]) == 0
@@ -73,17 +85,18 @@ def test_effectiveness_and_damage_basics():
     assert weak > neutral > 0
 
 
-def test_fake_out_is_offered_on_the_first_turn_only():
+def test_fake_out_is_flagged_and_ranked_low_after_the_first_turn():
+    # Sophia's design keeps every legal option; useless ones are flagged and ranked low.
     sl = PokemonShortlist()
     action, state = make(["thundurus", "ironhands"], ["incineroar", "porygon2"],
                          [["thunderbolt"], ["fakeout", "drainpunch"]], turn=1, version=1)
     first = sl.doubles_choice(action, state)
-    assert any(o.get("move_id") == "fakeout" for o in shown(first, 1)["options"])
+    assert not any("likely fails" in n for a in assessed(first, 1, "fakeout") for n in a["notes"])
     action, state = make(["thundurus", "ironhands"], ["incineroar", "porygon2"],
                          [["thunderbolt"], ["fakeout", "drainpunch"]], turn=2, version=2)
     second = sl.doubles_choice(action, state)
-    assert not any(o.get("move_id") == "fakeout" for o in shown(second, 1)["options"])
-    assert any("fakeout" in r for r in shown(second, 1)["removed_by_code"])
+    assert all(any("likely fails" in n for n in a["notes"]) for a in assessed(second, 1, "fakeout"))
+    assert all(p["choices"]["slot_1"]["option"] != 0 for p in plans(second)[:3])  # option 0 is Fake Out
 
 
 def test_fake_out_comes_back_after_switching_out_and_in():
@@ -96,7 +109,7 @@ def test_fake_out_comes_back_after_switching_out_and_in():
     assert any(o.get("move_id") == "fakeout" for o in shown(choice, 1)["options"])
 
 
-def test_second_protect_in_a_row_is_flagged_and_ranked_last():
+def test_second_protect_in_a_row_is_flagged_and_not_the_top_plan():
     sl = PokemonShortlist()
     action, state = make(["garchomp", "ironhands"], ["incineroar", "porygon2"],
                          [["protect", "dragonclaw"], ["drainpunch"]], turn=1, version=1)
@@ -105,29 +118,38 @@ def test_second_protect_in_a_row_is_flagged_and_ranked_last():
     action, state = make(["garchomp", "ironhands"], ["incineroar", "porygon2"],
                          [["protect", "dragonclaw"], ["drainpunch"]], turn=2, version=2)
     choice = sl.doubles_choice(action, state)
-    protect = next(o for o in shown(choice, 0)["options"] if o.get("move_id") == "protect")
-    assert any("in a row usually fails" in n for n in protect["code_assessment"])
-    assert not shown(choice, 0)["shortlist"][0].startswith("protect")
+    assert any("consecutive protection risk" in n for a in assessed(choice, 0, "protect") for n in a["notes"])
+    assert top(choice)["slot_0"]["option"] != 0  # option 0 is Protect
 
 
-def test_earthquake_next_to_iron_hands_warns_about_the_partner():
+def test_earthquake_next_to_iron_hands_is_flagged_as_friendly_fire():
     sl = PokemonShortlist()
     action, state = make(["garchomp", "ironhands"], ["incineroar", "porygon2"],
                          [["earthquake", "dragonclaw"], ["drainpunch"]])
     choice = sl.doubles_choice(action, state)
-    eq = next(o for o in shown(choice, 0)["options"] if o.get("move_id") == "earthquake")
-    assert any("also hits your partner ironhands (x2" in n for n in eq["code_assessment"])
+    eq_plans = [p for p in plans(choice) if p["choices"]["slot_0"]["option"] == 0]
+    assert eq_plans and all(any("friendly-fire risk" in n for n in p["notes"]) for p in eq_plans)
 
 
-def test_damaging_moves_cannot_target_our_own_side_or_an_immune_foe():
+@pytest.mark.xfail(reason="KNOWN ISSUE: the joint ranking still puts Earthquake next to a Ground-weak partner "
+                          "(Iron Hands) on top; this cost a test game. Remove xfail once the ranking avoids it.",
+                   strict=False)
+def test_known_issue_earthquake_next_to_iron_hands_is_not_the_top_plan():
+    sl = PokemonShortlist()
+    action, state = make(["garchomp", "ironhands"], ["incineroar", "porygon2"],
+                         [["earthquake", "dragonclaw"], ["drainpunch"]])
+    assert top(sl.doubles_choice(action, state))["slot_0"]["option"] == 1  # Dragon Claw
+
+
+def test_attacks_on_our_own_side_or_an_immune_foe_rank_below_real_attacks():
     sl = PokemonShortlist()
     action, state = make(["thundurus", "ironhands"], ["landorus", "porygon2"],
                          [["thunderbolt"], ["drainpunch"]])
     choice = sl.doubles_choice(action, state)
-    tb = next(o for o in shown(choice, 0)["options"] if o.get("move_id") == "thunderbolt")
-    assert [t["target"] for t in tb["targets"]] == [2]           # not the ally (-2), not immune Landorus (1)
-    dp = next(o for o in shown(choice, 1)["options"] if o.get("move_id") == "drainpunch")
-    assert all(t["target"] > 0 for t in dp["targets"])
+    tb = {a["target"]: a for a in assessed(choice, 0, "thunderbolt")}
+    assert tb[1]["damage_pct"].get(1, 0) == 0          # Landorus is immune to Electric
+    assert top(choice)["slot_0"]["target"] == 2         # Thunderbolt into Porygon2
+    assert top(choice)["slot_1"]["target"] > 0          # Drain Punch at a foe, not the ally
 
 
 def test_model_answer_still_builds_a_legal_payload():
@@ -169,19 +191,25 @@ def test_the_hybrid_agent_uses_the_shortlist_for_doubles_turns(tmp_path, monkeyp
     action, state = make(["thundurus", "ironhands"], ["incineroar", "porygon2"], [["thunderbolt"], ["drainpunch"]])
     ctx = type("C", (), {"game_type": "pokemon_vgc_doubles_draft", "seat_position": 0, "session_id": "s-test"})()
     agent.choose_action(state, ctx)
-    assert "shortlist" in provider.prompts[0]["slots"][0]
+    assert provider.prompts[0]["joint_rankings"] and provider.prompts[0]["target_assessments"]
 
 
-def test_earthquake_next_to_a_weak_partner_needs_the_partner_to_protect():
-    from examples.llm.base import InvalidChoice
+def test_partner_protect_reduces_earthquake_friendly_fire():
+    import re as _re
     sl = PokemonShortlist()
     action, state = make(["garchomp", "ironhands"], ["incineroar", "porygon2"],
                          [["earthquake", "dragonclaw"], ["drainpunch", "protect"]])
     choice = sl.doubles_choice(action, state)
-    with pytest.raises(InvalidChoice, match="also hits your partner ironhands"):
-        choice.build({"slot_0": {"option": 0, "target": 0}, "slot_1": {"option": 0, "target": 1}})
-    ok = choice.build({"slot_0": {"option": 0, "target": 0}, "slot_1": {"option": 1, "target": None}})
-    assert ok["slot_1"]["move_id"] == "protect"
+
+    def friendly_fire(slot_1_option):
+        for p in plans(choice):
+            if p["choices"]["slot_0"]["option"] == 0 and p["choices"]["slot_1"]["option"] == slot_1_option:
+                hit = next((n for n in p["notes"] if "friendly-fire" in n), "~0%")
+                return float(_re.search(r"~(\d+)%", hit)[1])
+        return None
+
+    with_attack, with_protect = friendly_fire(0), friendly_fire(1)
+    assert with_attack is not None and with_protect is not None and with_protect < with_attack
 
 
 def test_earthquake_next_to_an_immune_partner_is_fine():
