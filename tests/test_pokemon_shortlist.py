@@ -326,3 +326,70 @@ def test_preview_matchup_keeps_tier_a_answers():
            "opponent_roster": [{"name": "Incineroar", "species": "incineroar", "types": ["FIRE", "DARK"], "moves": []}]}
     g = preview_guidance(obs)
     assert g["suggested_bring"][0] == "Iron Hands"   # hits Incineroar super-effectively; Indeedee is hit by Knock Off
+
+
+# --- Switching out a Pokémon that is about to faint -------------------------------------------------
+
+def with_switch(action, state, slot, species, hp=1.0):
+    """Add a switch option (species only, as the server sends it) plus the full data in available_switches."""
+    obs = state.raw["observation"]
+    slots = action.input["action"]["slots"]
+    slots[slot]["options"].append({"type": "switch", "species": species})
+    pools = obs.setdefault("available_switches", [[], []])
+    pools[slot].append(mon(species, hp))
+    return action, state
+
+
+def test_replacement_data_comes_from_available_switches():
+    obs = {"available_switches": [[mon("ironhands", .6)], []]}
+    got = PokemonShortlist._replacement(obs, 0, {"type": "switch", "species": "ironhands"})
+    assert got["current_hp_fraction"] == .6 and got["types"] == ["FIGHTING", "ELECTRIC"]
+
+
+def test_low_hp_threatened_pokemon_prefers_switching_to_a_healthy_resist():
+    s = PokemonShortlist()
+    s._ours_tw = s._theirs_tw = s._trick_room = False
+    foes = {1: mon("incineroar"), 2: mon("landorus")}
+    dying = mon("thundurus", .15)
+    value, notes = s._switch_value(dying, mon("ironhands"), foes)
+    assert value > 0 and any("likely KO'd" in n for n in notes)
+
+
+def test_healthy_pokemon_does_not_switch_for_nothing():
+    s = PokemonShortlist()
+    s._ours_tw = s._theirs_tw = s._trick_room = False
+    value, _ = s._switch_value(mon("ironhands"), mon("thundurus"), {1: mon("porygon2")})
+    assert value < 0
+
+
+def test_switch_ranks_first_when_a_slow_active_would_be_knocked_out():
+    # Iron Hands at 8% is slower than both foes: it faints before acting, so bring in a healthy Porygon2.
+    action, state = make(["ironhands", "garchomp"], ["landorus", "thundurus"],
+                         [["drainpunch"], ["dragonclaw"]])
+    state.raw["observation"]["active_pokemon"][0]["current_hp_fraction"] = .08
+    action.input["action"]["slots"][0]["active"]["current_hp_fraction"] = .08
+    with_switch(action, state, 0, "porygon2")
+    choice = PokemonShortlist().doubles_choice(action, state)
+    assert top(choice)["slot_0"]["option"] == 1, plans(choice)[:2]
+    assert any("likely KO'd" in n for a in choice.prompt["target_assessments"]["slot_0"] for n in a.get("notes", []))
+
+
+def test_fast_active_that_secures_a_ko_stays_in():
+    # Thundurus at 8% outspeeds and knocks out Incineroar first: attacking beats switching.
+    action, state = make(["thundurus", "ironhands"], ["incineroar", "landorus"],
+                         [["thunderbolt"], ["drainpunch"]])
+    state.raw["observation"]["active_pokemon"][0]["current_hp_fraction"] = .08
+    action.input["action"]["slots"][0]["active"]["current_hp_fraction"] = .08
+    with_switch(action, state, 0, "porygon2")
+    choice = PokemonShortlist().doubles_choice(action, state)
+    assert top(choice)["slot_0"]["option"] == 0
+
+
+def test_protect_the_slot_that_would_faint_before_moving():
+    action, state = make(["ironhands", "garchomp"], ["landorus", "thundurus"],
+                         [["drainpunch", "protect"], ["dragonclaw"]])
+    state.raw["observation"]["active_pokemon"][0]["current_hp_fraction"] = .08
+    action.input["action"]["slots"][0]["active"]["current_hp_fraction"] = .08
+    choice = PokemonShortlist().doubles_choice(action, state)
+    assert top(choice)["slot_0"]["option"] == 1
+    assert any("knocked out before moving" in n for a in assessed(choice, 0, "protect") for n in a.get("notes", []))

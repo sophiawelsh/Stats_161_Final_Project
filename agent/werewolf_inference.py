@@ -44,12 +44,16 @@ WEIGHTS = {
     # onto a bandwagon, so who STARTED it says much more than who voted for it.
     # A lead, not proof: in one test game it pointed at all three wolves, in the next the
     # village voted out an innocent "first accuser". Kept below a voting signal's weight.
-    "started_push_on_innocent": 0.2,
+    # Set to 0 after 8 test games: in two of them our villagers voted out "whoever first pushed the
+    # last innocent" three days running and every one of them was a villager (wolves rarely start pushes).
+    "started_push_on_innocent": 0.0,
     "started_push_on_wolf": -0.3,
     # Voted for someone else on a day the town voted out a wolf (e.g. after the seer named it).
     "voted_against_wolf_elimination": 0.9,
     # Said something only a wolf would ("they're likely a villager", "improves our position").
     "wolf_slip": 1.5,
+    # Publicly accused by a villager the wolves then killed at night: wolves kill whoever is onto them.
+    "accused_by_night_victim": 0.5,
 }
 FIRST_PUSHERS = 3  # how many of the earliest accusers count as having started a push
 SEER_KILL_BONUS = 50.0  # puts a claimed seer above any other night-kill target
@@ -69,6 +73,20 @@ _SEER_HINT = re.compile(
 )
 _SEER_RESULT = re.compile(
     r"\bplayer\s*(\d+)\s+(?:is|was)\s+(?:a |an |the )?(wolf|werewolf|villager|innocent|good|clear)\b", re.I
+)
+# Accusations whose only reason is silence ("hasn't spoken", "quiet", "not contributed"). In 8 test games
+# almost every day-1 elimination was a villager voted out on exactly this, and our agents then counted
+# it as "multiple accusations". These are recorded separately and never count as accusations.
+_SILENCE = re.compile(
+    r"\b(?:quiet|silen(?:t|ce)|nervous|hesitant|inactiv\w*|lurk\w*|(?:has|have)n'?t (?:spoken|said|talked|participated|contributed|engaged|made any claims)|"
+    r"not (?:spoken|said|talked|participated|contributed|engaged)|(?:lack of|little|no) (?:contribution|participation|engagement|input|claims)|"
+    r"(?:hasn'?t|haven'?t|didn'?t) (?:said|spoken) (?:much|anything)|said (?:very )?little|(?:said|says|contributed) nothing)",
+    re.I,
+)
+_REAL_EVIDENCE = re.compile(
+    r"\b(?:vot(?:e|ed|ing) (?:for|against) player|voted|seer|claim(?:ed)?\s+(?:to be|seer|villager)|contradict\w*|lied|lying|"
+    r"defend\w*|revealed|night|killed|slip|changed)\b",
+    re.I,
 )
 _DEFEND = re.compile(
     r"\b(?:trust|clear(?:ed)?|innocent|not (?:a |the )?(?:wolf|werewolf)|is (?:a )?villager|is good|confirmed good)\b",
@@ -187,6 +205,7 @@ class WerewolfInference:
         self.day_accusers: dict = defaultdict(lambda: defaultdict(set))
         # target seat -> [(day, accuser)] in the order the public accusations arrived (first per accuser)
         self.accusation_order: dict = defaultdict(list)
+        self.silence_accusers: dict = defaultdict(lambda: defaultdict(set))
         self.slips: list[dict] = []  # [{day, seat, text}] wolf-perspective slips in others' public messages
 
     # -- ingest ----------------------------------------------------------------
@@ -316,6 +335,12 @@ class WerewolfInference:
             for seat in seats:
                 self.mentions[seat] += 1
             targeted = {int(a or b) for a, b in _TARGETED_ACCUSE.findall(sentence)} - {sender}
+            if (targeted or _ACCUSE.search(sentence)) and _SILENCE.search(sentence) \
+                    and not _REAL_EVIDENCE.search(_TARGETED_ACCUSE.sub(" ", sentence)) and not _DEFEND.search(sentence):
+                if public and self.day is not None:
+                    for seat in (targeted or seats):
+                        self.silence_accusers[self.day][seat].add(sender)
+                continue
             if targeted and not _DEFEND.search(sentence):
                 seats = targeted
                 store, public_store = self.accusations, self.public_accusations
@@ -428,12 +453,13 @@ class WerewolfInference:
             "accusations_against_you_today": self.accusations_against_me(),
             "wolf_slips": [{"player": f"Player{s['seat']}", "day": s["day"], "said": s["text"]}
                            for s in self.slips if s["seat"] in self.alive],
-            "you_are_a_leading_suspect": self.me is not None and f"Player{self.me}" in list(self._named_today())[:2],
-            "first_to_push_each_eliminated_player": {
-                f"Player{s}": {"revealed_role": v["role"], "voted_out_day": v["day"],
-                               "first_accusers": [f"Player{p}" for p in v["pushers"]]}
-                for s, v in sorted(self._first_pushers().items())
+            "you_are_a_leading_suspect": self.me is not None and f"Player{self.me}" in list(self.pressure_today())[:2],
+            "accused_only_for_being_quiet_today": {
+                f"Player{t}": [f"Player{s}" for s in sorted(a)]
+                for t, a in sorted((self.silence_accusers.get(self.day, {}) if self.day is not None else {}).items())
+                if t in self.alive and a
             },
+            "suspected_by_night_victims": self._night_victim_suspects(),
             "role_claims": {f"Player{s}": sorted(r) for s, r in self.public_claims.items() if r},
             "credible_seer_claim": None if (cs := self.credible_seer()) is None else f"Player{cs}",
             "credible_seer_wolf_call": next(
@@ -485,18 +511,41 @@ class WerewolfInference:
                 result[seat] = {"role": info["role"], "day": day, "pushers": pushers[:FIRST_PUSHERS]}
         return result
 
+    def _night_victim_suspects(self) -> dict:
+        """Living players each night-killed non-wolf had publicly accused before dying."""
+        out = {}
+        for v, info in sorted(self.revealed.items()):
+            if info.get("cause") == "night_kill" and info.get("role") in ("villager", "seer"):
+                named = sorted(t for t in self.public_accusations.get(v, set()) if t in self.alive)
+                if named:
+                    out[f"Player{v}"] = [f"Player{t}" for t in named]
+        return out
+
     def accusations_against_me(self) -> list[dict]:
         """Today's public accusations against our own seat, with what was said, so the agent
         can answer them instead of staying silent (silence under accusation looks guilty)."""
         if self.me is None or self.day is None:
             return []
-        accusers = self.day_accusers.get(self.day, {}).get(self.me, set())
+        accusers = self.day_accusers.get(self.day, {}).get(self.me, set()) | \
+            self.silence_accusers.get(self.day, {}).get(self.me, set())
         said = []
         for m in self.messages:
             if m["day"] == self.day and m["from"] in accusers and m["to"] == "everyone" \
                     and re.search(rf"\bplayer\s*{self.me}\b", m["text"], re.I):
                 said.append({"from": f"Player{m['from']}", "said": m["text"]})
         return said
+
+    def pressure_today(self, day: int | None = None) -> dict:
+        """Like _named_today but also counting silence-only accusations: those carry no evidence,
+        yet in practice they are what gets players voted out, so self-defence and the wolves'
+        safety checks must see them."""
+        day = self.day if day is None else day
+        merged = defaultdict(set)
+        for src in (self.day_accusers, self.silence_accusers):
+            for t, a in (src.get(day, {}) if day is not None else {}).items():
+                merged[t] |= a
+        ranked = sorted(((t, a) for t, a in merged.items() if t in self.alive and a), key=lambda kv: (-len(kv[1]), kv[0]))
+        return {f"Player{t}": [f"Player{s}" for s in sorted(a)] for t, a in ranked}
 
     def _named_today(self, day: int | None = None) -> dict:
         """Living players publicly named as a suspect in today's discussion (or the given
@@ -562,12 +611,14 @@ class WerewolfInference:
         slips = [s for s in self.slips if s["seat"] == p]
         if slips:  # public record; counted at most twice
             evidence.extend((f"wolf_slip_day_{s['day']}", WEIGHTS["wolf_slip"]) for s in slips[:2])
+        for v, info in self.revealed.items():  # public record: same for both views
+            if info.get("cause") == "night_kill" and info.get("role") in ("villager", "seer") \
+                    and p in self.public_accusations.get(v, set()):
+                evidence.append((f"accused_by_night_victim_Player{v}", WEIGHTS["accused_by_night_victim"]))
         for target, push in self._first_pushers().items():  # public record: same for both views
             if p in push["pushers"]:
                 if push["role"] == "werewolf":
                     evidence.append((f"started_push_on_wolf_Player{target}", WEIGHTS["started_push_on_wolf"]))
-                else:
-                    evidence.append((f"started_push_on_innocent_Player{target}", WEIGHTS["started_push_on_innocent"]))
         return evidence
 
     def _seer_weight(self, p: int, known: dict[int, str], public: bool) -> float:
@@ -664,7 +715,9 @@ class WerewolfInference:
             suspected_by_town = public_profiles.get(f"Player{p}", {}).get("role_estimates", {}).get("werewolf", 0.0)
             score = 100 * (
                 0.30 * min(1.0, seer_p * 3 + claimed_seer)
-                + 0.25 * min(1.0, len(accused_wolves) / max(len(wolves), 1))
+                # Killing someone who publicly accused a teammate points straight at that teammate:
+                # villagers now read facts.suspected_by_night_victims. (A claimed seer is still the kill.)
+                - 0.15 * min(1.0, len(accused_wolves) / max(len(wolves), 1))
                 + 0.15 * vote_share
                 + 0.10 * influence
                 + 0.20 * (1 - suspected_by_town)  # kill the trusted; the town may vote out its suspects for free
@@ -672,7 +725,7 @@ class WerewolfInference:
             # Today's leading suspects will probably be voted out by the town anyway; killing one wastes
             # the night and turns suspicion onto whoever accused them. (A claimed seer is still worth it.)
             # At night the day counter has already advanced: use the discussion that just ended.
-            named = self._named_today() or (self._named_today(self.day - 1) if self.day else {})
+            named = self.pressure_today() or (self.pressure_today(self.day - 1) if self.day else {})
             leading_suspect = f"Player{p}" in list(named)[:2]
             if leading_suspect and not claimed_seer:
                 score *= 0.5
@@ -685,7 +738,9 @@ class WerewolfInference:
                 "accused_your_team": [f"Player{t}" for t in sorted(accused_wolves)],
                 "voted_for_your_team_share": round(vote_share, 2), "town_suspicion": round(suspected_by_town, 2),
                 **({"note": "a leading suspect today: the town may vote them out for you"}
-                   if leading_suspect and not claimed_seer else {}),
+                   if leading_suspect and not claimed_seer else
+                   {"note": "accused your teammate in public: killing them points the town at that teammate"}
+                   if accused_wolves and not claimed_seer else {}),
             })
         return sorted(result, key=lambda x: -x["threat_score"])
 

@@ -200,3 +200,56 @@ def preview_guidance(obs: dict) -> dict:
             "our_most_threatened": most_threatened,
             "matchup_scores": matchup, "suggested_bring": best_four,
             "their_common_attack_types": common_attack_types}
+
+
+# Base power and category of the damaging moves in the card pool, for estimating what the OPPONENT can do
+# to us (their moves come from CARD_MOVES). Multi-hit moves use their typical total; spread flags match
+# Showdown's targets (both foes, or everyone adjacent).
+MOVE_DATA: dict[str, dict] = {
+    "aquajet": {"bp": 40, "cat": "PHYSICAL", "priority": 1}, "bleakwindstorm": {"bp": 100, "cat": "SPECIAL", "spread": True},
+    "bodypress": {"bp": 80, "cat": "PHYSICAL"}, "bravebird": {"bp": 120, "cat": "PHYSICAL"},
+    "bulletpunch": {"bp": 40, "cat": "PHYSICAL", "priority": 1}, "closecombat": {"bp": 120, "cat": "PHYSICAL"},
+    "darkpulse": {"bp": 80, "cat": "SPECIAL"}, "dazzlinggleam": {"bp": 80, "cat": "SPECIAL", "spread": True},
+    "direclaw": {"bp": 80, "cat": "PHYSICAL"}, "dracometeor": {"bp": 130, "cat": "SPECIAL"},
+    "drainpunch": {"bp": 75, "cat": "PHYSICAL"}, "earthquake": {"bp": 100, "cat": "PHYSICAL", "spread": True},
+    "eruption": {"bp": 150, "cat": "SPECIAL", "spread": True}, "extremespeed": {"bp": 80, "cat": "PHYSICAL", "priority": 2},
+    "facade": {"bp": 70, "cat": "PHYSICAL"}, "fakeout": {"bp": 40, "cat": "PHYSICAL", "priority": 3},
+    "flareblitz": {"bp": 120, "cat": "PHYSICAL"}, "flashcannon": {"bp": 80, "cat": "SPECIAL"},
+    "foulplay": {"bp": 95, "cat": "PHYSICAL"}, "freezedry": {"bp": 70, "cat": "SPECIAL"},
+    "gigadrain": {"bp": 75, "cat": "SPECIAL"}, "glaiverush": {"bp": 120, "cat": "PHYSICAL"},
+    "grassyglide": {"bp": 55, "cat": "PHYSICAL"}, "headlongrush": {"bp": 120, "cat": "PHYSICAL"},
+    "heatwave": {"bp": 95, "cat": "SPECIAL", "spread": True}, "highhorsepower": {"bp": 95, "cat": "PHYSICAL"},
+    "hurricane": {"bp": 110, "cat": "SPECIAL"}, "hydropump": {"bp": 110, "cat": "SPECIAL"},
+    "hypervoice": {"bp": 90, "cat": "SPECIAL", "spread": True}, "icebeam": {"bp": 90, "cat": "SPECIAL"},
+    "iceshard": {"bp": 40, "cat": "PHYSICAL", "priority": 1}, "iciclecrash": {"bp": 85, "cat": "PHYSICAL"},
+    "iciclespear": {"bp": 75, "cat": "PHYSICAL"}, "icywind": {"bp": 55, "cat": "SPECIAL", "spread": True},
+    "ironhead": {"bp": 80, "cat": "PHYSICAL"}, "knockoff": {"bp": 97, "cat": "PHYSICAL"},
+    "kowtowcleave": {"bp": 85, "cat": "PHYSICAL"}, "liquidation": {"bp": 85, "cat": "PHYSICAL"},
+    "lowkick": {"bp": 80, "cat": "PHYSICAL"}, "makeitrain": {"bp": 120, "cat": "SPECIAL", "spread": True},
+    "moonblast": {"bp": 95, "cat": "SPECIAL"}, "mysticalfire": {"bp": 75, "cat": "SPECIAL"},
+    "overheat": {"bp": 130, "cat": "SPECIAL"}, "poisonjab": {"bp": 80, "cat": "PHYSICAL"},
+    "pollenpuff": {"bp": 90, "cat": "SPECIAL"}, "psychic": {"bp": 90, "cat": "SPECIAL"},
+    "rockslide": {"bp": 75, "cat": "PHYSICAL", "spread": True}, "sacredsword": {"bp": 90, "cat": "PHYSICAL"},
+    "scald": {"bp": 80, "cat": "SPECIAL"}, "scaleshot": {"bp": 75, "cat": "PHYSICAL"},
+    "shadowball": {"bp": 80, "cat": "SPECIAL"}, "sludgebomb": {"bp": 90, "cat": "SPECIAL"},
+    "snarl": {"bp": 55, "cat": "SPECIAL", "spread": True}, "spiritbreak": {"bp": 75, "cat": "PHYSICAL"},
+    "suckerpunch": {"bp": 70, "cat": "PHYSICAL", "priority": 1}, "surgingstrikes": {"bp": 75, "cat": "PHYSICAL"},
+    "thunderbolt": {"bp": 90, "cat": "SPECIAL"}, "triattack": {"bp": 80, "cat": "SPECIAL"},
+    "uturn": {"bp": 70, "cat": "PHYSICAL"}, "waterfall": {"bp": 80, "cat": "PHYSICAL"},
+    "wavecrash": {"bp": 120, "cat": "PHYSICAL"}, "weatherball": {"bp": 50, "cat": "SPECIAL"},
+    "wildcharge": {"bp": 90, "cat": "PHYSICAL"}, "woodhammer": {"bp": 120, "cat": "PHYSICAL"},
+}
+MOVE_TYPES.setdefault("makeitrain", "STEEL")
+
+
+def foe_moves(foe: dict) -> list[dict]:
+    """The damaging moves an opponent Pokémon can use (its fixed card set plus anything revealed), as
+    move dicts the damage estimate understands."""
+    names = set(CARD_MOVES.get(_key(foe.get("species") or foe.get("name")), [])) | {_key(m) for m in foe.get("moves") or []}
+    out = []
+    for m in names:
+        d = MOVE_DATA.get(m)
+        if d and MOVE_TYPES.get(m):
+            out.append({"move_id": m, "base_power": d["bp"], "category": d["cat"], "move_type": MOVE_TYPES[m],
+                        "spread": d.get("spread", False), "priority": d.get("priority", 0)})
+    return out

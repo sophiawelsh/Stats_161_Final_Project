@@ -85,10 +85,13 @@ _WEREWOLF_PUBLIC_RULES = (
     "question. Never send a generic call to 'discuss', 'share thoughts' or 'coordinate'. Do not repeat "
     "a point that you or anyone else already made, and don't pad messages with 'let's avoid a tie'. "
     "Being quiet or having 'not contributed' is NOT evidence: never accuse or vote for someone for that "
-    "alone. Real evidence is votes, contradictions, claims, seer results, and facts."
-    "first_to_push_each_eliminated_player (who started the push against a player later revealed as "
-    "innocent). facts.named_as_suspect_today shows who has been accused today: back the leading suspect "
+    "alone, and 'several players suspect them' is not evidence either when their reason was silence "
+    "(facts.accused_only_for_being_quiet_today lists those; they are left out of named_as_suspect_today). "
+    "Real evidence is votes, contradictions, claims, seer results, and facts. "
+    "facts.named_as_suspect_today shows who has been accused today: back the leading suspect "
     "only if the reason given for them is real evidence; otherwise name a better suspect and why. "
+    "Don't vote someone out for having started or joined the push on a player later revealed innocent: "
+    "most players joined that push, and in test games that reasoning voted out villager after villager. "
     "If you have nothing new to add, choose 'end'."
 )
 
@@ -403,7 +406,7 @@ class LLMAgent:
         found_wolf = any(r == "werewolf" for s, r in ww.investigations.items() if s in ww.alive)
         counterclaim = any("seer" in r for s, r in ww.public_claims.items() if s != ww.me and s in ww.alive)
         cleared = {f"Player{s}" for s, r in ww.investigations.items() if r != "werewolf" and s in ww.alive}
-        leading = list(ww.facts()["named_as_suspect_today"])[:2]
+        leading = list(ww.pressure_today())[:2]
         saves_innocent = any(p in cleared for p in leading)
         # About to be voted out: dying with unshared results wastes them.
         saves_itself = f"Player{ww.me}" in leading
@@ -426,20 +429,21 @@ class LLMAgent:
         """Living claimed seers (not wolves) that the town is NOT already piling on today. A wolf
         neither votes for nor publicly attacks them; they are tonight's kill instead."""
         ww = self._werewolf
-        leading = {int(p.replace("Player", "")) for p in list(ww.facts()["named_as_suspect_today"])[:2]}
+        leading = {int(p.replace("Player", "")) for p in list(ww.pressure_today())[:2]}
         return {s for s, r in ww.public_claims.items()
                 if "seer" in r and s in ww.alive and s not in ww.fellow_wolves and s != ww.me and s not in leading}
 
     def _accused_by_others_today(self) -> dict[int, int]:
         """How many players other than us have publicly accused each seat today."""
         ww = self._werewolf
-        today = ww.day_accusers.get(ww.day, {}) if ww.day is not None else {}
-        return {seat: len(accusers - {ww.me}) for seat, accusers in today.items()}
+        today = ww.pressure_today()
+        return {int(t.replace("Player", "")): len({int(a.replace("Player", "")) for a in acc} - {ww.me})
+                for t, acc in today.items()}
 
     def _todays_doomed(self) -> list[int]:
         """Today's two leading suspects, unless they claimed seer (a seer is always worth the kill)."""
         ww = self._werewolf
-        leading = [int(p.replace("Player", "")) for p in list(ww.facts()["named_as_suspect_today"])[:2]]
+        leading = [int(p.replace("Player", "")) for p in list(ww.pressure_today())[:2]]
         return [s for s in leading if "seer" not in ww.public_claims.get(s, set())]
 
     def _named_kill_target(self, lead: int, actions: list[LegalAction]) -> tuple[LegalAction | None, bool]:

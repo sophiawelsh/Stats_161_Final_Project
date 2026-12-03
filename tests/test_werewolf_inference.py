@@ -199,36 +199,50 @@ def test_targeted_accusation_names_only_the_target():
     assert inf.public_accusations[11] == {3}
 
 
-def test_first_pushers_of_an_innocent_become_suspects():
-    # Day 2: seats 6, 9, 0 push Player1 first ("silence"), then many pile on; Player1 is voted
-    # out and revealed as a villager. (Day-1 pushes are ignored; see the test below.)
-    day1 = [
-        (6, [], "I'm concerned about Player1's silence today. I'm voting for Player1."),
-        (9, [], "I'm voting for Player1 due to the lack of evidence against them."),
-        (0, [], "I'm leaning towards voting for Player1 based on the lack of any claims."),
-        (5, [], "I'm voting for Player1 today."),
-        (7, [], "I'm voting for Player1 since they are quiet."),
+def test_starting_a_push_on_an_innocent_is_not_held_against_anyone():
+    # In two test games this signal voted out villager after villager: most players had joined the push.
+    day2 = [
+        (6, [], "I'm voting for Player1 because they voted for Player5 yesterday."),
+        (9, [], "I'm voting for Player1, their vote on day 1 was odd."),
     ]
     inf = WerewolfInference()
-    inf.observe(make_state(me=4, observation="Your role: VILLAGER", messages=day1, day=2))
+    inf.observe(make_state(me=4, observation="Your role: VILLAGER", messages=day2, day=2))
     alive = [i for i in range(N) if i != 1]
-    votes = [(2, {s: 1 for s in alive if s != 4} | {4: 1}, 1)]
+    votes = [(2, {s: 1 for s in alive}, 1)]
     a = inf.update(make_state(me=4, observation="Your role: VILLAGER", alive=alive,
                               dead=[(1, "villager", 2, "vote")], votes=votes, day=3), Ctx(4))
-    push = a["facts"]["first_to_push_each_eliminated_player"]["Player1"]
-    assert push["first_accusers"] == ["Player6", "Player9", "Player0"]
-    top3 = sorted(a["players"], key=lambda k: -(a["players"][k]["suspicion_score"] or 0))[:3]
-    assert set(top3) == {"Player6", "Player9", "Player0"}
+    assert "first_to_push_each_eliminated_player" not in a["facts"]
+    assert not any("started_push" in e for e in a["players"]["Player6"]["evidence"])
 
 
-def test_day_one_pushes_are_ignored():
-    msgs = [(6, [], "I'm voting for Player4 for being quiet.")]
+def test_silence_only_accusations_are_not_counted_as_accusations():
+    msgs = [(6, [], "I'm voting for Player4 for being quiet."),
+            (7, [], "Player4 hasn't contributed anything yet, suspicious."),
+            (8, [], "I suspect Player3 because they voted for Player5 on day 1.")]
     inf = WerewolfInference()
-    inf.observe(make_state(me=0, observation="Your role: VILLAGER", messages=msgs, day=1))
-    alive = [i for i in range(N) if i != 4]
+    a = inf.update(make_state(me=0, observation="Your role: VILLAGER", messages=msgs, day=2), Ctx(0))
+    assert "Player4" not in a["facts"]["named_as_suspect_today"]
+    assert a["facts"]["named_as_suspect_today"]["Player3"] == ["Player8"]
+    assert a["facts"]["accused_only_for_being_quiet_today"]["Player4"] == ["Player6", "Player7"]
+    assert list(inf.pressure_today())[0] == "Player4"  # still what gets players voted out
+
+
+def test_silence_accusation_against_me_still_asks_for_a_defence():
+    msgs = [(6, [], "I'm voting for Player0, they've been quiet.")]
+    inf = WerewolfInference()
+    a = inf.update(make_state(me=0, observation="Your role: VILLAGER", messages=msgs, day=2), Ctx(0))
+    assert [x["from"] for x in a["facts"]["accusations_against_you_today"]] == ["Player6"]
+
+
+def test_players_a_night_victim_accused_gain_suspicion():
+    msgs = [(3, [], "I suspect Player8 because they voted for Player5 yesterday.")]
+    inf = WerewolfInference()
+    inf.observe(make_state(me=0, observation="Your role: VILLAGER", messages=msgs, day=2))
+    alive = [i for i in range(N) if i != 3]
     a = inf.update(make_state(me=0, observation="Your role: VILLAGER", alive=alive,
-                              dead=[(4, "villager", 1, "vote")], day=2), Ctx(0))
-    assert a["facts"]["first_to_push_each_eliminated_player"] == {}
+                              dead=[(3, "villager", 3, "night_kill")], day=3), Ctx(0))
+    assert a["facts"]["suspected_by_night_victims"] == {"Player3": ["Player8"]}
+    assert any("accused_by_night_victim_Player3" in e for e in a["players"]["Player8"]["evidence"])
 
 
 def test_credible_seer_is_detected_and_named_wolf_reported():

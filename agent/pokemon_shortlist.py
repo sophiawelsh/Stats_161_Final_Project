@@ -159,11 +159,68 @@ class PokemonShortlist:
             chance *= .67; why.append('confused (acts ~67%)')
         return chance, why
 
+    @staticmethod
+    def _replacement(obs, n, option):
+        """Full data for a switch option's Pokémon. Options carry only the species; the server puts the
+        rest (HP, types, stats) in observation.available_switches[slot]."""
+        if isinstance(option.get('pokemon'), dict) and option['pokemon'].get('types'):
+            return option['pokemon']
+        key = lambda v: ''.join(ch for ch in str(v or '').lower() if ch.isalnum())
+        want = key(option.get('species'))
+        pools = obs.get('available_switches') or []
+        pool = pools[n] if isinstance(pools, list) and 0 <= n < len(pools) and isinstance(pools[n], list) else \
+            [p for sub in pools if isinstance(sub, list) for p in sub] if isinstance(pools, list) else []
+        for p in pool:
+            if isinstance(p, dict) and want and want in (key(p.get('species')), key(p.get('name'))):
+                return p
+        return None
+
+    def _threat(self, mon, foes):
+        """Worst damage (% of max HP) the active foes can do to this Pokémon this turn, from their fixed
+        card sets: (best single hit, both foes focusing it, fastest foe's best hit lands before us)."""
+        from agent.pokemon_scouting import foe_moves  # lazy: scouting imports this module
+        best, total, first = 0.0, 0.0, 0.0
+        for f in foes.values():
+            hits = [estimate_damage_pct(m, f, mon, m['spread'] and len(foes) > 1) for m in foe_moves(f)]
+            top = max(hits or [0.0])
+            best = max(best, top); total += top
+            if not self._acts_before(mon, f): first = max(first, top)
+        return best, total, first
+
+    def _switch_value(self, me, replacement, foes):
+        """Switching out a Pokémon that is about to be knocked out keeps it for later, if the incoming
+        one can take the hit. Utility on the same scale as damage (a KO opportunity is worth ~45)."""
+        if not foes or hp(replacement) <= 0: return -50, ['replacement has fainted']
+        now_best, now_total, now_first = self._threat(me, foes)
+        in_best, in_total, _ = self._threat(replacement, foes)
+        h_me, h_in = hp(me), hp(replacement)
+        # Chance the active is knocked out if it stays (rough: one foe alone, or both focusing it).
+        p_ko = .85 if now_best >= h_me else .5 if now_total >= h_me else .15 if now_total >= .7 * h_me else 0.
+        # If it moves first anyway it still gets its attack off before fainting: staying is worth more.
+        if p_ko and now_first < h_me: p_ko *= .5
+        survives = in_best < h_in
+        notes = []
+        value = 0.
+        if p_ko:
+            value += 55 * p_ko * (1 if survives else .3)
+            notes.append(f"{me.get('species')} at {h_me:.0f}% likely KO'd this turn (~{p_ko:.0%}, foes hit up to ~{now_best:.0f}%)")
+        # Taking the hit on the way in is the price; a resisting, healthy switch-in pays less.
+        value -= .5 * min(in_best, h_in) + (25 if not survives else 0)
+        notes.append(f"{replacement.get('species')} ({h_in:.0f}% HP) takes up to ~{in_best:.0f}% coming in"
+                     + ("" if survives else " and may faint"))
+        # A healthy active with no threat should stay in: switching loses a turn of damage.
+        if not p_ko: value -= 10
+        return round(value, 1), notes
+
     def _candidates(self,slot,obs,index,foes):
         n=slot.get('slot',index); me=slot.get('active') or {}; species=me.get('species')
         available=obs.get('available_moves') or []
         moves={m.get('id'):m for m in (available[n] or []) if isinstance(m,dict)} if isinstance(available,list) and 0<=n<len(available) else {}
         acts, why = self._acting_chance(me, obs)
+        # A Pokémon that faster foes can knock out before it moves will usually not get its attack off;
+        # without this, a dying slow attacker's move still counted in full and switching never ranked.
+        _, _, hit_first = self._threat(me, foes) if foes else (0, 0, 0)
+        faint_first = hit_first >= hp(me) > 0
         result=[]
         for i,o in enumerate(slot.get('options') or []):
             mid=o.get('move_id'); kind=o.get('type'); info={**moves.get(mid,{}),**o}
@@ -171,6 +228,9 @@ class PokemonShortlist:
             for t in targets:
                 c={'option':i,'target':t,'kind':kind,'move':mid,'species':o.get('species'),'actor':me,'info':info,'hits':{},'accuracy':accuracy_fraction(info.get('accuracy'))*(acts if kind=='move' else 1.),'utility':0.,'notes':list(why) if kind=='move' else []}
                 if kind=='move':
+                    prio=info.get('priority',PRIORITY.get(mid,0))
+                    if faint_first and not (isinstance(prio,(int,float)) and prio>0):
+                        c['accuracy']*=.35; c['notes'].append(f'faster foes can likely knock it out first (~{hit_first:.0f}% vs {hp(me):.0f}% HP)')
                     cls=str(info.get('target','')).upper().replace('-','_'); spread=cls in SPREAD_TARGETS
                     c['ally_hit']=cls in HITS_ALLY_TOO
                     c['spread']=spread
@@ -187,6 +247,12 @@ class PokemonShortlist:
                     elif mid=='fakeout': c['utility']+=12 if c['hits'].get(t,0)>0 else 0
                     if mid in SELF_GUARDS:
                         c['utility']+= 10 if hp(me)<40 else 4
+                        # VGC basics: Protect the slot that is about to be knocked out (often double-targeted)
+                        # while the partner attacks freely, and use Protect to burn turns of the opponent's Tailwind.
+                        if faint_first:
+                            c['utility']+=18; c['notes'].append('Protect: this slot would likely be knocked out before moving')
+                            if getattr(self,'_theirs_tw',False) and not getattr(self,'_expected_tw',False):
+                                c['utility']+=8; c['notes'].append('Protect also burns a turn of their Tailwind')
                         if self.last_move.get(species) in SELF_GUARDS: c['utility']-=18; c['notes'].append('consecutive protection risk')
                     if mid in PIVOT_MOVES:
                         # U-turn and friends switch the user OUT after hitting: chip damage for a lost
@@ -205,13 +271,11 @@ class PokemonShortlist:
                         c['notes'].append('verify current speed-control effects before use')
                 elif kind=='switch':
                     c['utility']=-3
-                    # Use replacement metadata only when supplied; do not invent a roster.
-                    replacement=o.get('pokemon') or o.get('details') or o
-                    if isinstance(replacement,dict) and replacement.get('types'):
+                    replacement=self._replacement(obs,n,o)
+                    if replacement:
                         c['replacement']=replacement
-                        def exposure(p):
-                            return sum(max([effectiveness(t,p.get('types')) for t in f.get('types') or []] or [1]) for f in foes.values())
-                        c['utility']+=10*(exposure(me)-exposure(replacement))
+                        bonus,notes=self._switch_value(me,replacement,foes)
+                        c['utility']+=bonus; c['notes']+=notes
                 elif kind=='pass': c['utility']=-15
                 result.append(c)
         return result
@@ -237,6 +301,9 @@ class PokemonShortlist:
                 chance+=prob*(total>=h*1.05)
                 early+=prob*(before>=h*1.05)
             score+=expected+45*chance+12*early; ko+=chance
+            # Remove their speed control first: a Prankster Tailwind setter keeps enabling its partners.
+            if ''.join(ch for ch in str(f.get('species','')).lower() if ch.isalnum()) in PRANKSTER_TAILWIND:
+                score+=10*chance
             if chance>.01: notes.append(f"{f.get('species')}: estimated KO opportunity {chance:.0%} (hit/miss model only)")
         for c in pair:
             # Life Orb: each damaging hit costs the user 10% of its max HP (a test-game Thundurus at 5%
