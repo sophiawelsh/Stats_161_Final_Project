@@ -311,3 +311,81 @@ def test_seer_under_pressure_may_reveal():
     st.phase = "messaging"
     assert agent.choose_message(st, Ctx(seat=2)).content == reveal["message"]
     assert "reveal now" in provider.prompts[0]["instructions"]
+
+
+SEER_CLAIM = [(7, [], "I am the seer: Player4 is a wolf.")]
+
+
+def test_claimed_seer_is_the_top_night_kill():
+    from agent.werewolf_inference import WerewolfInference
+    from types import SimpleNamespace
+    inf = WerewolfInference()
+    inf.observe(make_state(me=2, observation=WOLF_OBS, day=1, messages=SEER_CLAIM))
+    inf.day = 1  # a different, trusted player also accused a wolf
+    inf._ingest_message(SimpleNamespace(index=99, type="chat", sender=11, recipients=[], content="I suspect Player9."))
+    kills = [(i, f"Kill Player{i}") for i in range(N) if i not in (2, 4, 9)]
+    a = inf.update(make_state(me=2, observation=WOLF_OBS, day=2, phase="night_wolf", legal=kills), None)
+    team = a["werewolf_team_analysis"]
+    assert team["nighttime_target_rankings"][0]["player"] == "Player7"
+    assert team["living_claimed_seers"] == ["Player7"]
+
+
+def test_wolf_is_not_offered_a_day_vote_on_a_seer_the_town_is_not_doubting():
+    provider = ScriptedProvider({"action_id": "5", "reasoning_summary": "x"})
+    agent = h.LLMAgent(provider, log=lambda *_: None)
+    agent.choose_action(make_state(me=2, observation=WOLF_OBS, legal=VOTES, day=2, messages=SEER_CLAIM), Ctx())
+    assert "7" not in {a["action_id"] for a in provider.prompts[0]["legal_actions"]}
+
+
+def test_wolf_may_join_once_the_town_piles_on_the_seer():
+    msgs = SEER_CLAIM + [(s, [], "I'm voting for Player7, the seer claim is fake.") for s in (1, 3, 5)]
+    provider = ScriptedProvider({"action_id": "7", "reasoning_summary": "x"})
+    agent = h.LLMAgent(provider, log=lambda *_: None)
+    agent.choose_action(make_state(me=2, observation=WOLF_OBS, legal=VOTES, day=2, messages=msgs), Ctx())
+    assert "7" in {a["action_id"] for a in provider.prompts[0]["legal_actions"]}
+
+
+def test_wolf_public_attack_on_the_seer_is_refused_but_reporting_it_is_fine():
+    attack = {"decision": "send", "message": "Player7 is lying about being the seer. Vote Player7 out.", "recipient": None}
+    report = {"decision": "send", "message": "Player7 says Player3 is a wolf; let's hear Player3 first.", "recipient": None}
+    provider = ScriptedProvider(attack, report)
+    agent = h.LLMAgent(provider, log=lambda *_: None)
+    agent._wolves_messaged = {4, 9}  # allies already messaged this round
+    st = make_state(me=2, observation=WOLF_OBS, legal=[], day=2, messages=SEER_CLAIM)
+    st.phase = "messaging"
+    agent._round = st.state_version
+    assert agent.choose_message(st, Ctx()).content == report["message"]
+    assert "Player7 claimed seer" in provider.prompts[0]["instructions"]
+
+
+def test_lead_wolf_is_told_to_name_the_seer():
+    provider = ScriptedProvider({"decision": "send", "message": "Kill Player7 tonight.", "recipient": 4})
+    agent = h.LLMAgent(provider, log=lambda *_: None)
+    st = make_state(me=2, observation=WOLF_OBS, legal=[], day=2, messages=SEER_CLAIM)
+    st.phase = "messaging"
+    agent.choose_message(st, Ctx())
+    assert "As LEAD wolf, name Player7" in provider.prompts[0]["instructions"]
+
+
+def test_wolf_cannot_publicly_push_a_vote_on_its_teammate():
+    bus = {"decision": "send", "message": "I'm voting Player4 because Player7, a claimed seer, identified them as a wolf.", "recipient": None}
+    other = {"decision": "send", "message": "Player11 voted out a villager on day 1. Why, Player11?", "recipient": None}
+    provider = ScriptedProvider(bus, other)
+    agent = h.LLMAgent(provider, log=lambda *_: None)
+    agent._wolves_messaged = {4, 9}
+    st = make_state(me=2, observation=WOLF_OBS, legal=[], day=2, messages=SEER_CLAIM)
+    st.phase = "messaging"
+    agent._round = st.state_version
+    assert agent.choose_message(st, Ctx()).content == other["message"]
+
+
+@pytest.mark.parametrize("text", [
+    "I believe Player7's claim as seer needs scrutiny. What do others think about Player7's credibility?",
+    "I find Player7's claim questionable; their role as seer may be a ruse.",
+])
+def test_soft_doubts_about_the_seer_count_as_attacks(text):
+    assert h._attacks_on(text, [7]) == 7
+
+
+def test_reporting_the_seer_is_not_an_attack():
+    assert h._attacks_on("Player7 says Player3 is a wolf; let's hear Player3 first.", [7]) is None

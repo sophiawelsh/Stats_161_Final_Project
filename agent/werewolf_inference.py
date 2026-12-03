@@ -50,6 +50,7 @@ WEIGHTS = {
     "voted_against_wolf_elimination": 0.9,
 }
 FIRST_PUSHERS = 3  # how many of the earliest accusers count as having started a push
+SEER_KILL_BONUS = 50.0  # puts a claimed seer above any other night-kill target
 
 _PLAYER_REF = re.compile(r"\b(?:player|seat)\s*#?\s*(\d+)\b", re.I)
 # Role claims must be FIRST-PERSON. A bare "as the seer" also matches "Player10, who was revealed
@@ -640,6 +641,10 @@ class WerewolfInference:
             leading_suspect = f"Player{p}" in list(named)[:2]
             if leading_suspect and not claimed_seer:
                 score *= 0.5
+            # A claimed seer is the night kill: their checks find wolves every night, and a night kill
+            # is anonymous, so it points at nobody (unlike arguing with them or voting them out by day).
+            if claimed_seer:
+                score += SEER_KILL_BONUS
             result.append({
                 "player": f"Player{p}", "threat_score": round(score, 1), "claimed_seer": claimed_seer,
                 "accused_your_team": [f"Player{t}" for t in sorted(accused_wolves)],
@@ -710,5 +715,9 @@ class WerewolfInference:
                     "The most-named target dies; a tie goes to the LOWEST seat number. Agree on one target "
                     "with your fellow wolves by private message during the day."
                 ),
+                "living_claimed_seers": [
+                    f"Player{s}" for s, r in sorted(self.public_claims.items())
+                    if "seer" in r and s in self.alive and s not in self.fellow_wolves and s != self.me
+                ],
             }
         return analysis

@@ -2,7 +2,7 @@ from __future__ import annotations
 
 from pathlib import Path
 from agent.pokemon_shortlist import PokemonShortlist
-from agent.werewolf_inference import WerewolfInference
+from agent.werewolf_inference import _ACCUSE, _DEFEND, _TARGETED_ACCUSE, WerewolfInference
 
 import inspect
 import json
@@ -203,6 +203,11 @@ class LLMAgent:
             # Never vote out (or be offered) a fellow wolf; the server already omits them at night.
             safe = [a for a in actions if _action_seat(a) not in ww.fellow_wolves]
             actions = safe or actions
+            if is_vote:
+                # Being one of the few who vote out a claimed seer is a giveaway: the seer is the night
+                # kill instead. Join a vote on the seer only once the town itself is piling on them.
+                exposed = self._seers_to_leave_alone_by_day()
+                actions = [a for a in actions if _action_seat(a) not in exposed] or actions
             if is_kill:
                 # Split night votes kill the lowest seat named, not the agreed target. The lowest-seat
                 # living wolf decides; everyone (the lead included) plays the target it named privately.
@@ -326,6 +331,7 @@ class LLMAgent:
                 fellow_wolves=allies, not_yet_messaged=[s for s in allies if s not in self._wolves_messaged],
                 seer_may_reveal=self._seer_may_reveal() if role == "seer" else True,
                 lead_wolf=min(set(allies) | {self._werewolf.me}) if role == "werewolf" and self._werewolf.me is not None else None,
+                protected_seers=sorted(self._seers_to_leave_alone_by_day()) if role == "werewolf" else [],
             )
             facts = analysis.get("facts", {})
             pending_ally = role == "werewolf" and any(s not in self._wolves_messaged for s in allies)
@@ -372,6 +378,14 @@ class LLMAgent:
         # About to be voted out: dying with unshared results wastes them.
         saves_itself = f"Player{ww.me}" in leading
         return found_wolf or counterclaim or saves_innocent or saves_itself or ww.facts()["village_margin"] <= 2
+
+    def _seers_to_leave_alone_by_day(self) -> set[int]:
+        """Living claimed seers (not wolves) that the town is NOT already piling on today. A wolf
+        neither votes for nor publicly attacks them; they are tonight's kill instead."""
+        ww = self._werewolf
+        leading = {int(p.replace("Player", "")) for p in list(ww.facts()["named_as_suspect_today"])[:2]}
+        return {s for s, r in ww.public_claims.items()
+                if "seer" in r and s in ww.alive and s not in ww.fellow_wolves and s != ww.me and s not in leading}
 
     def _named_kill_target(self, lead: int, actions: list[LegalAction]) -> LegalAction | None:
         """The kill target the lead wolf named in its latest private message to a fellow
@@ -528,6 +542,41 @@ def _public_summary(action: LegalAction, role: str | None, model_summary: str) -
     return "Night action submitted."
 
 
+_VOTE_FOR = re.compile(r"\b(?:vot(?:e|ing)|eliminat(?:e|ing))\s+(?:for\s+|against\s+|out\s+|to eliminate\s+)?player\s*(\d+)", re.I)
+
+
+def _pushes_vote_on(text: str, seats: list[int]) -> int | None:
+    """The first of `seats` the message says to vote for / eliminate, or accuses directly."""
+    for sentence in re.split(r"[.!?;\n]+", text):
+        targets = {int(n) for n in _VOTE_FOR.findall(sentence)}
+        targets |= {int(a or b) for a, b in _TARGETED_ACCUSE.findall(sentence)}
+        for seat in seats:
+            if seat in targets and not _DEFEND.search(sentence):
+                return seat
+    return None
+
+
+def _attacks_on(text: str, seats: list[int]) -> int | None:
+    """The first of `seats` that a message accuses (a targeted accusation, or a sentence naming
+    them with accusing words), else None."""
+    for sentence in re.split(r"[.!?;\n]+", text):
+        targeted = {int(a or b) for a, b in _TARGETED_ACCUSE.findall(sentence)}
+        for seat in seats:
+            named = re.search(rf"\bplayer\s*{seat}\b", sentence, re.I)
+            # Not the bare word "wolf": "Player5 says Player3 is a wolf" reports the seer, it doesn't attack them.
+            if seat in targeted or (named and _SEER_ATTACK.search(sentence) and not _DEFEND.search(sentence)):
+                return seat
+    return None
+
+
+_SEER_ATTACK = re.compile(
+    r"\b(?:suspect|suspicious|sus|lying|liar|lies|fake|false|not (?:the |a |really )?seer|doubt\w*|don't trust|"
+    r"do not trust|can't trust|vote (?:for|out)|voting for|eliminate|question\w*|scrutin\w*|ruse|credib\w*|"
+    r"skeptic\w*|sceptic\w*|not convinced|unconvinc\w*|dubious|mislead\w*|bluff\w*)\b",
+    re.I,
+)
+
+
 def _defence_instructions(role: str | None, accused: list[dict], facts: dict) -> str:
     """What to say when someone has publicly accused us today."""
     who = ", ".join(sorted({a["from"] for a in accused}))
@@ -585,7 +634,9 @@ _SEER_REVEAL = re.compile(
 
 def _werewolf_message_choice(state: GameState, *, requests_left: int, role: str | None,
                              fellow_wolves: list[int], not_yet_messaged: list[int],
-                             seer_may_reveal: bool = True, lead_wolf: int | None = None) -> Choice:
+                             seer_may_reveal: bool = True, lead_wolf: int | None = None,
+                             protected_seers: list[int] | None = None) -> Choice:
+    protected_seers = protected_seers or []
     me = state.raw.get("your_position")
     players = [p["position"] for p in state.raw.get("players") or [] if isinstance(p, dict)
                and isinstance(p.get("position"), int)]
@@ -618,6 +669,22 @@ def _werewolf_message_choice(state: GameState, *, requests_left: int, role: str 
                 "claims seer and the village is not close to losing: revealing now only makes you the next "
                 "target. Talk like a villager (votes, claims, contradictions) without mentioning your checks"
             )
+        if recipient is None and role == "werewolf" and fellow_wolves:
+            pushed = _pushes_vote_on(text, fellow_wolves)
+            if pushed is not None:
+                raise InvalidChoice(
+                    f"this public message pushes the town toward Player{pushed}, your fellow wolf. Code never votes "
+                    "for a teammate, so saying you will contradicts your real vote, which everyone sees. Talk about "
+                    "other players instead"
+                )
+        if recipient is None and role == "werewolf" and protected_seers:
+            attacked = _attacks_on(text, protected_seers)
+            if attacked:
+                raise InvalidChoice(
+                    f"this public message attacks Player{attacked}, a claimed seer the town is not doubting. A wolf "
+                    "who argues with the seer marks themselves when the seer is killed tonight. Leave the seer for "
+                    "the night kill: talk about other players, or agree with the town"
+                )
         if recipient is None:
             if role == "werewolf" and _WOLF_LEAK.search(text):
                 raise InvalidChoice(
@@ -641,6 +708,14 @@ def _werewolf_message_choice(state: GameState, *, requests_left: int, role: str 
             " Revealing is allowed now." if seer_may_reveal else
             " Do NOT reveal yet: you have no wolf result, nobody else claims seer and the village is not close "
             "to losing. Do not mention being the seer or your checks; argue from votes and claims like a villager."
+        )
+    if role == "werewolf" and protected_seers:
+        names = ", ".join(f"Player{s}" for s in protected_seers)
+        instructions += (
+            f" {names} claimed seer. Do not argue with or accuse them in public and do not vote for them unless the "
+            "town is already piling on them: they are tonight's kill, and a night kill points at nobody."
+            + (f" As LEAD wolf, name {names.split(', ')[0]} as tonight's target in your private message."
+               if lead_wolf == me and fellow_wolves else "")
         )
     if role == "werewolf" and fellow_wolves and lead_wolf is not None:
         instructions += (
