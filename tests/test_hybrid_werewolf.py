@@ -255,3 +255,59 @@ def test_lead_wolf_without_a_named_target_lets_the_model_choose():
     result = agent.choose_action(make_state(me=2, observation=WOLF_OBS.replace("Player4, Player9", "Player4, Player9"),
                                             legal=kills, day=2, phase="night_wolf"), Ctx(seat=2))
     assert result.action.label == "Kill Player12"
+
+
+ACCUSATIONS = [(6, [], "I'm voting for Player2, they have been quiet and suspicious."),
+               (9, [], "I suspect Player2 as well.")]
+
+
+def test_accused_villager_is_told_to_defend_and_gets_an_extra_message():
+    provider = ScriptedProvider({"decision": "send", "message": "Player6: I voted for Player1, a revealed wolf.", "recipient": None},
+                                {"decision": "send", "message": "Player8 voted out a villager on day 1.", "recipient": None},
+                                {"decision": "send", "message": "Third message.", "recipient": None})
+    agent = h.LLMAgent(provider, log=lambda *_: None)
+    st = make_state(me=2, observation="Your role: VILLAGER", legal=[], day=2, messages=ACCUSATIONS)
+    st.phase = "messaging"
+    first = agent.choose_message(st, Ctx(seat=2))
+    p = provider.prompts[0]
+    assert "DEFEND YOURSELF" in p["instructions"] and {a["from"] for a in p["accusations_against_you_today"]} == {"Player6", "Player9"}
+    assert isinstance(first, SendMessage)
+    agent.choose_message(st, Ctx(seat=2))
+    assert "DEFEND YOURSELF" not in provider.prompts[1]["instructions"]   # answered once per round
+    third = agent.choose_message(st, Ctx(seat=2))                        # budget 2 + 1 for the defence
+    assert isinstance(third, SendMessage)
+    assert agent.choose_message(st, Ctx(seat=2)) is TERMINATE_MESSAGING
+
+
+def test_unaccused_player_gets_no_defence_prompt():
+    provider = ScriptedProvider({"decision": "end", "message": "", "recipient": None})
+    agent = h.LLMAgent(provider, log=lambda *_: None)
+    st = make_state(me=3, observation="Your role: VILLAGER", legal=[], day=2, messages=ACCUSATIONS)
+    st.phase = "messaging"
+    agent.choose_message(st, Ctx(seat=3))
+    assert "DEFEND YOURSELF" not in provider.prompts[0]["instructions"]
+
+
+def test_accused_wolf_messages_its_allies_first_then_defends_as_a_villager():
+    provider = ScriptedProvider({"decision": "send", "message": "Kill Player7 tonight.", "recipient": 4},
+                                {"decision": "send", "message": "Target Player7.", "recipient": 9},
+                                {"decision": "send", "message": "Player6, I voted with the town on day 1.", "recipient": None})
+    agent = h.LLMAgent(provider, log=lambda *_: None)
+    st = make_state(me=2, observation=WOLF_OBS, legal=[], day=2, messages=ACCUSATIONS)
+    st.phase = "messaging"
+    for _ in range(3):
+        agent.choose_message(st, Ctx())
+    assert "DEFEND YOURSELF" not in provider.prompts[0]["instructions"]   # ally message comes first
+    assert "DEFEND YOURSELF" in provider.prompts[2]["instructions"]
+    assert "As a wolf" in provider.prompts[2]["instructions"]
+
+
+def test_seer_under_pressure_may_reveal():
+    obs = "=== Werewolf ===\nYour role: SEER\nYour investigations: Player8 is villager\n"
+    reveal = {"decision": "send", "message": "I am the seer: Player8 is a villager. Don't vote me out.", "recipient": None}
+    provider = ScriptedProvider(reveal)
+    agent = h.LLMAgent(provider, log=lambda *_: None)
+    st = make_state(me=2, observation=obs, legal=[], day=2, messages=ACCUSATIONS)
+    st.phase = "messaging"
+    assert agent.choose_message(st, Ctx(seat=2)).content == reveal["message"]
+    assert "reveal now" in provider.prompts[0]["instructions"]

@@ -165,6 +165,7 @@ class LLMAgent:
         self._round_requests = 0
         self._round_ended = False
         self._wolves_messaged: set[int] = set()
+        self._defended = False
         self._rng = random.Random()
         self.decision_calls = 0
         self.message_calls = 0
@@ -302,9 +303,15 @@ class LLMAgent:
         if state.state_version != self._round:
             self._round, self._round_requests, self._round_ended = state.state_version, 0, False
             self._wolves_messaged = set()
+            self._defended = False
         is_werewolf = (context.game_type or "") == "werewolf"
         role = self._werewolf.my_role if is_werewolf else None
         budget = WOLF_MESSAGE_REQUESTS_PER_ROUND if role == "werewolf" else MESSAGE_REQUESTS_PER_ROUND
+        accused = self._werewolf.accusations_against_me() if is_werewolf else []
+        if accused:
+            # Being accused this round gives one extra message for the answer. (Only while we are
+            # still talking: we never send a chat after our own terminate, which the server may refuse.)
+            budget += 1
         if self._round_ended or self._round_requests >= budget:
             self._round_ended = True
             return TERMINATE_MESSAGING
@@ -321,7 +328,11 @@ class LLMAgent:
                 lead_wolf=min(set(allies) | {self._werewolf.me}) if role == "werewolf" and self._werewolf.me is not None else None,
             )
             facts = analysis.get("facts", {})
-            if (role in ("villager", "seer") and facts.get("top_suspects")
+            pending_ally = role == "werewolf" and any(s not in self._wolves_messaged for s in allies)
+            if accused and not self._defended and not pending_ally:
+                choice.prompt["instructions"] += " " + _defence_instructions(role, accused, facts)
+                choice.prompt["accusations_against_you_today"] = accused
+            elif (role in ("villager", "seer") and facts.get("top_suspects")
                     and (facts.get("endgame") or facts.get("clear_top_suspect"))):
                 top = facts["top_suspects"][0]
                 choice.prompt["instructions"] += (
@@ -335,6 +346,8 @@ class LLMAgent:
         value, _ = self._ask(choice, state, context, counter="message_calls", analysis=analysis)
         if isinstance(value, SendMessage) and value.recipients:
             self._wolves_messaged.update(value.recipients)
+        elif isinstance(value, SendMessage) and accused:
+            self._defended = True  # a public message after being accused is our answer this round
         if value is None:
             self._log("[llm] message: FALLBACK to ending the discussion round (no valid model answer in time)")
             value = TERMINATE_MESSAGING
@@ -356,7 +369,9 @@ class LLMAgent:
         cleared = {f"Player{s}" for s, r in ww.investigations.items() if r != "werewolf" and s in ww.alive}
         leading = list(ww.facts()["named_as_suspect_today"])[:2]
         saves_innocent = any(p in cleared for p in leading)
-        return found_wolf or counterclaim or saves_innocent or ww.facts()["village_margin"] <= 2
+        # About to be voted out: dying with unshared results wastes them.
+        saves_itself = f"Player{ww.me}" in leading
+        return found_wolf or counterclaim or saves_innocent or saves_itself or ww.facts()["village_margin"] <= 2
 
     def _named_kill_target(self, lead: int, actions: list[LegalAction]) -> LegalAction | None:
         """The kill target the lead wolf named in its latest private message to a fellow
@@ -511,6 +526,33 @@ def _public_summary(action: LegalAction, role: str | None, model_summary: str) -
     if label.lower() == "abstain":
         return "Abstained."
     return "Night action submitted."
+
+
+def _defence_instructions(role: str | None, accused: list[dict], facts: dict) -> str:
+    """What to say when someone has publicly accused us today."""
+    who = ", ".join(sorted({a["from"] for a in accused}))
+    leading = facts.get("you_are_a_leading_suspect")
+    base = (
+        f"DEFEND YOURSELF: {who} accused you today (see accusations_against_you_today for their exact words)"
+        + (" and you are one of today's leading suspects, so you may be voted out" if leading else "")
+        + ". Your next PUBLIC message must answer the accusation: quote the specific claim and rebut it with facts "
+        "from the record (your votes in facts.votes_by_day, who you accused and whether they turned out to be "
+        "wolves). Stay calm and brief; do not attack the accuser just for accusing you. Then name who you think "
+        "is more suspicious and why, so the vote moves to a better target."
+    )
+    if role == "werewolf":
+        return base + (
+            " As a wolf: defend exactly as an innocent villager would. Never mention your teammates, never push "
+            "the town toward a fellow wolf, and do not over-explain (long, emotional defences look guilty). "
+            "Redirect toward a villager the town already doubts, citing a real vote or contradiction."
+        )
+    if role == "seer":
+        return base + (
+            " As the seer: if you are a leading suspect, reveal now ('I am the seer: ...' with ALL your results) "
+            "rather than die with your information; otherwise defend like a villager without mentioning your checks."
+            if leading else " As the seer: defend like a villager and do not mention your checks yet."
+        )
+    return base
 
 
 _ROLE_MESSAGE_RULES = {

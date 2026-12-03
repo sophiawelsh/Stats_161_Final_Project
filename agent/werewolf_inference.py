@@ -394,6 +394,8 @@ class WerewolfInference:
             "voted_out_a_revealed_nonwolf": dict(voted_out_nonwolf),
             "voted_for_a_revealed_wolf": dict(voted_for_wolf),
             "named_as_suspect_today": self._named_today(),
+            "accusations_against_you_today": self.accusations_against_me(),
+            "you_are_a_leading_suspect": self.me is not None and f"Player{self.me}" in list(self._named_today())[:2],
             "first_to_push_each_eliminated_player": {
                 f"Player{s}": {"revealed_role": v["role"], "voted_out_day": v["day"],
                                "first_accusers": [f"Player{p}" for p in v["pushers"]]}
@@ -449,6 +451,19 @@ class WerewolfInference:
             if pushers:
                 result[seat] = {"role": info["role"], "day": day, "pushers": pushers[:FIRST_PUSHERS]}
         return result
+
+    def accusations_against_me(self) -> list[dict]:
+        """Today's public accusations against our own seat, with what was said, so the agent
+        can answer them instead of staying silent (silence under accusation looks guilty)."""
+        if self.me is None or self.day is None:
+            return []
+        accusers = self.day_accusers.get(self.day, {}).get(self.me, set())
+        said = []
+        for m in self.messages:
+            if m["day"] == self.day and m["from"] in accusers and m["to"] == "everyone" \
+                    and re.search(rf"\bplayer\s*{self.me}\b", m["text"], re.I):
+                said.append({"from": f"Player{m['from']}", "said": m["text"]})
+        return said
 
     def _named_today(self, day: int | None = None) -> dict:
         """Living players publicly named as a suspect in today's discussion (or the given
