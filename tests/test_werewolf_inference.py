@@ -3,6 +3,7 @@ https://api.altruagent-game.com/skill/werewolf (text observation, game_state
 keyed by display name, players mapping names to seats)."""
 
 from altruagent import GameState
+import pytest
 
 from agent.werewolf_inference import WerewolfInference, default_wolf_count
 
@@ -340,3 +341,31 @@ def test_wolves_prefer_killing_a_trusted_player_over_the_towns_suspect():
     p6 = next(r for r in ranking if r["player"] == "Player6")
     assert "may vote them out for you" in p6.get("note", "")
     assert order.index("Player6") > order.index("Player7")  # an untouched, trusted player ranks higher
+
+
+@pytest.mark.parametrize("text,slip", [
+    # real lines from a test game
+    ("I vote Player5 because many suspect them and eliminating a non-wolf improves our position.", True),
+    ("I'm voting for Player0—they've been silent and contributed nothing, making them a likely villager.", True),
+    ("I vote for Player5 because they have not contributed much and seem a low-risk target.", True),
+    ("I vote for Player4; they've been quiet and haven't provided solid evidence, so likely a villager.", True),
+    # not slips
+    ("Player4 is likely a villager, so don't vote them.", False),
+    ("I vote for Player5 because they have been silent and many suspect them.", False),
+    ("Player5 was a villager, so whoever pushed them deserves a look.", False),
+])
+def test_wolf_slip_detection(text, slip):
+    from agent.werewolf_inference import is_wolf_slip
+    assert is_wolf_slip(text) is slip
+
+
+def test_slips_become_evidence_and_a_fact():
+    from types import SimpleNamespace
+    inf = WerewolfInference()
+    inf.observe(make_state(me=0, observation="Your role: VILLAGER", day=1))
+    inf.day = 1
+    inf._ingest_message(SimpleNamespace(index=1, type="chat", sender=10, recipients=[],
+        content="I vote for Player5 because eliminating a non-wolf improves our position."))
+    a = inf.update(make_state(me=0, observation="Your role: VILLAGER", day=1), Ctx(0))
+    assert a["facts"]["wolf_slips"][0]["player"] == "Player10"
+    assert a["facts"]["top_suspects"][0]["player"] == "Player10"

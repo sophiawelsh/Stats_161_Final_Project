@@ -48,6 +48,8 @@ WEIGHTS = {
     "started_push_on_wolf": -0.3,
     # Voted for someone else on a day the town voted out a wolf (e.g. after the seer named it).
     "voted_against_wolf_elimination": 0.9,
+    # Said something only a wolf would ("they're likely a villager", "improves our position").
+    "wolf_slip": 1.5,
 }
 FIRST_PUSHERS = 3  # how many of the earliest accusers count as having started a push
 SEER_KILL_BONUS = 50.0  # puts a claimed seer above any other night-kill target
@@ -86,6 +88,31 @@ _TARGETED_ACCUSE = re.compile(
     r"(?:suspicious|a wolf|lying|hiding|evasive|sus|silence|quiet)",
     re.I,
 )
+
+
+# Wolf-perspective slips in OTHER players' public messages: only a wolf wants a target because they
+# are "likely a villager" or "low-risk", or says a non-wolf elimination "improves our position".
+# In a test game two wolves wrote exactly these lines and nobody noticed.
+_WOLF_SLIP = re.compile(
+    r"\b(?:(?:eliminating|voting out|killing|removing)\s+(?:a\s+)?(?:non-?wolf|villager)\s+(?:improves|helps|is good for)"
+    r"|improves our position|low[- ]risk\s+(?:target|elimination|vote|pick)|seem\w*\s+(?:a\s+)?low[- ]risk"
+    r"|our (?:team|pack|side)\b|we wolves|us wolves|fellow wol(?:f|ves))",
+    re.I,
+)
+# "likely a villager" is a slip only as a REASON TO ELIMINATE someone (a villager defending a player
+# says it too: "Player4 is likely a villager, don't vote them").
+_LIKELY_VILLAGER = re.compile(r"\blikely\s+(?:a\s+)?villager\b", re.I)
+_ELIMINATE_WORDS = re.compile(r"\b(?:vot(?:e|ing)|eliminat\w*|target\w*|kill\w*)\b", re.I)
+_DONT = re.compile(r"\b(?:don'?t|do not|shouldn'?t|should not|not)\s+(?:vote|eliminate|target|kill)", re.I)
+
+
+def is_wolf_slip(text: str) -> bool:
+    if _WOLF_SLIP.search(text):
+        return True
+    for sentence in re.split(r"[.!?\n]+", text):  # not ';': "I vote for Player4; ... so likely a villager"
+        if _LIKELY_VILLAGER.search(sentence) and _ELIMINATE_WORDS.search(sentence) and not _DONT.search(sentence):
+            return True
+    return False
 
 
 def default_wolf_count(table_size: int) -> int:
@@ -160,6 +187,7 @@ class WerewolfInference:
         self.day_accusers: dict = defaultdict(lambda: defaultdict(set))
         # target seat -> [(day, accuser)] in the order the public accusations arrived (first per accuser)
         self.accusation_order: dict = defaultdict(list)
+        self.slips: list[dict] = []  # [{day, seat, text}] wolf-perspective slips in others' public messages
 
     # -- ingest ----------------------------------------------------------------
 
@@ -269,6 +297,8 @@ class WerewolfInference:
         public = not recipients
         text = str(getattr(message, "content", "")).replace("’", "'")
         self.messages.append({"day": self.day, "from": sender, "to": recipients or "everyone", "text": text})
+        if public and sender != self.me and is_wolf_slip(text):
+            self.slips.append({"day": self.day, "seat": sender, "text": text})
 
         for match in _ROLE_CLAIM.finditer(text):
             self._add(self.claims, self.public_claims, sender, _norm_role(match[1] or match[2]), public)
@@ -396,6 +426,8 @@ class WerewolfInference:
             "voted_for_a_revealed_wolf": dict(voted_for_wolf),
             "named_as_suspect_today": self._named_today(),
             "accusations_against_you_today": self.accusations_against_me(),
+            "wolf_slips": [{"player": f"Player{s['seat']}", "day": s["day"], "said": s["text"]}
+                           for s in self.slips if s["seat"] in self.alive],
             "you_are_a_leading_suspect": self.me is not None and f"Player{self.me}" in list(self._named_today())[:2],
             "first_to_push_each_eliminated_player": {
                 f"Player{s}": {"revealed_role": v["role"], "voted_out_day": v["day"],
@@ -527,6 +559,9 @@ class WerewolfInference:
         for target in defenses.get(p, set()):
             if known.get(target) == "werewolf":
                 evidence.append((f"defended_wolf_Player{target}", WEIGHTS["defended_known_wolf"]))
+        slips = [s for s in self.slips if s["seat"] == p]
+        if slips:  # public record; counted at most twice
+            evidence.extend((f"wolf_slip_day_{s['day']}", WEIGHTS["wolf_slip"]) for s in slips[:2])
         for target, push in self._first_pushers().items():  # public record: same for both views
             if p in push["pushers"]:
                 if push["role"] == "werewolf":

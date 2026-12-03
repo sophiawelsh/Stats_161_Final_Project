@@ -223,6 +223,10 @@ class LLMAgent:
             # Never vote out a player your own checks cleared (a test-game seer did exactly that).
             cleared = {s for s, r in ww.investigations.items() if r != "werewolf"}
             actions = [a for a in actions if _action_seat(a) not in cleared] or actions
+            # A wolf the seer has found is the vote: certain information beats any argument. (In a test
+            # game the seer knew Player10 was a wolf; the vote tied 3-3 and nobody was eliminated.)
+            found = {s for s, r in ww.investigations.items() if r == "werewolf" and s in ww.alive}
+            actions = [a for a in actions if _action_seat(a) in found] or actions
         elif role == "villager" and is_vote:
             # Never vote out the only seer claimant whose results all match the revealed roles.
             credible = ww.credible_seer()
@@ -330,11 +334,20 @@ class LLMAgent:
                 state, requests_left=budget - self._round_requests, role=role,
                 fellow_wolves=allies, not_yet_messaged=[s for s in allies if s not in self._wolves_messaged],
                 seer_may_reveal=self._seer_may_reveal() if role == "seer" else True,
+                seer_must_reveal=self._seer_must_reveal() if role == "seer" else None,
                 lead_wolf=min(set(allies) | {self._werewolf.me}) if role == "werewolf" and self._werewolf.me is not None else None,
                 protected_seers=sorted(self._seers_to_leave_alone_by_day()) if role == "werewolf" else [],
             )
             facts = analysis.get("facts", {})
             pending_ally = role == "werewolf" and any(s not in self._wolves_messaged for s in allies)
+            slips = facts.get("wolf_slips") or []
+            if role in ("villager", "seer") and slips:
+                s = slips[-1]
+                choice.prompt["instructions"] += (
+                    f" WOLF SLIP: {s['player']} said \"{s['said'][:160]}\" (day {s['day']}). Only a wolf talks about "
+                    "eliminating someone because they are 'likely a villager' or 'low-risk', or says a non-wolf "
+                    f"elimination 'improves our position'. Quote it publicly and push the vote onto {s['player']}."
+                )
             if accused and not self._defended and not pending_ally:
                 choice.prompt["instructions"] += " " + _defence_instructions(role, accused, facts)
                 choice.prompt["accusations_against_you_today"] = accused
@@ -378,6 +391,19 @@ class LLMAgent:
         # About to be voted out: dying with unshared results wastes them.
         saves_itself = f"Player{ww.me}" in leading
         return found_wolf or counterclaim or saves_innocent or saves_itself or ww.facts()["village_margin"] <= 2
+
+    def _seer_must_reveal(self) -> dict | None:
+        """When the seer has found a living wolf and has not yet claimed publicly: the results to
+        announce ({wolves: [...], all: "PlayerX is a wolf, ..."}), else None. Hinting is not enough:
+        the village only acts on an explicit claim."""
+        ww = self._werewolf
+        wolves = sorted(s for s, r in ww.investigations.items() if r == "werewolf" and s in ww.alive)
+        already_claimed = "seer" in ww.public_claims.get(ww.me, set())
+        if not wolves or already_claimed:
+            return None
+        results = ", ".join(f"Player{s} is {'a wolf' if r == 'werewolf' else 'a villager'}"
+                            for s, r in sorted(ww.investigations.items()))
+        return {"wolves": wolves, "results": results}
 
     def _seers_to_leave_alone_by_day(self) -> set[int]:
         """Living claimed seers (not wolves) that the town is NOT already piling on today. A wolf
@@ -634,7 +660,8 @@ _SEER_REVEAL = re.compile(
 
 def _werewolf_message_choice(state: GameState, *, requests_left: int, role: str | None,
                              fellow_wolves: list[int], not_yet_messaged: list[int],
-                             seer_may_reveal: bool = True, lead_wolf: int | None = None,
+                             seer_may_reveal: bool = True, seer_must_reveal: dict | None = None,
+                             lead_wolf: int | None = None,
                              protected_seers: list[int] | None = None) -> Choice:
     protected_seers = protected_seers or []
     me = state.raw.get("your_position")
@@ -646,6 +673,11 @@ def _werewolf_message_choice(state: GameState, *, requests_left: int, role: str 
 
     def build(answer: dict):
         if answer.get("decision") == "end":
+            if role == "seer" and seer_must_reveal:
+                raise InvalidChoice(
+                    f"before ending, reveal publicly: 'I am the seer: {seer_must_reveal['results']}.' "
+                    "and ask everyone to vote for the wolf"
+                )
             if must_message_ally:
                 raise InvalidChoice(
                     f"before ending, send a private message to fellow wolf seat {not_yet_messaged[0]} "
@@ -663,6 +695,14 @@ def _werewolf_message_choice(state: GameState, *, requests_left: int, role: str 
                 f"this message must be PRIVATE: set recipient to fellow wolf seat {not_yet_messaged[0]} and name "
                 "tonight's kill target. Public messages come after your allies know the target"
             )
+        if role == "seer" and seer_must_reveal:
+            wolf_named = any(re.search(rf"\bplayer\s*{w}\b", text, re.I) for w in seer_must_reveal["wolves"])
+            if recipient is not None or not (re.search(r"\b(?:i am|i'm)\s+(?:the |a )?seer\b", text, re.I) and wolf_named):
+                raise InvalidChoice(
+                    "you have found a wolf: your next message must be a PUBLIC, explicit reveal that starts "
+                    f"'I am the seer: {seer_must_reveal['results']}.' and asks everyone to vote for the wolf. "
+                    "Hints without saying you are the seer are ignored by the village"
+                )
         if recipient is None and role == "seer" and not seer_may_reveal and _SEER_REVEAL.search(text):
             raise InvalidChoice(
                 "this public message reveals that you are the seer, but you have not found a wolf, nobody else "
@@ -703,7 +743,13 @@ def _werewolf_message_choice(state: GameState, *, requests_left: int, role: str 
         "speak this round after this one. Other players may be lying. "
         f"{_ROLE_MESSAGE_RULES.get(role or '', '')} {_WEREWOLF_PUBLIC_RULES}"
     )
-    if role == "seer":
+    if role == "seer" and seer_must_reveal:
+        instructions += (
+            f" REQUIRED NOW: you found a wolf. Reveal publicly and explicitly, starting with exactly "
+            f"'I am the seer: {seer_must_reveal['results']}.' then ask everyone to vote for "
+            f"{', '.join('Player' + str(w) for w in seer_must_reveal['wolves'])}. Do not hint; say it."
+        )
+    elif role == "seer":
         instructions += (
             " Revealing is allowed now." if seer_may_reveal else
             " Do NOT reveal yet: you have no wolf result, nobody else claims seer and the village is not close "

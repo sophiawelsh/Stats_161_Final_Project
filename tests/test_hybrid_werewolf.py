@@ -389,3 +389,40 @@ def test_soft_doubts_about_the_seer_count_as_attacks(text):
 
 def test_reporting_the_seer_is_not_an_attack():
     assert h._attacks_on("Player7 says Player3 is a wolf; let's hear Player3 first.", [7]) is None
+
+
+SEER_FOUND_WOLF = "=== Werewolf ===\nYour role: SEER\nYour investigations: Player1 is villager, Player10 is wolf\n"
+
+
+def test_seer_that_found_a_wolf_must_reveal_explicitly():
+    hint = {"decision": "send", "message": "Player10 voted to eliminate non-wolves on both days. Let's target them!", "recipient": None}
+    end = {"decision": "end", "message": "", "recipient": None}
+    reveal = {"decision": "send", "message": "I am the seer: Player1 is a villager, Player10 is a wolf. Vote Player10.", "recipient": None}
+    provider = ScriptedProvider(hint, end) 
+    agent = h.LLMAgent(provider, log=lambda *_: None)
+    st = make_state(me=2, observation=SEER_FOUND_WOLF, legal=[], day=3)
+    st.phase = "messaging"
+    assert agent.choose_message(st, Ctx(seat=2)) is TERMINATE_MESSAGING  # both refused -> fallback ends the round
+    assert "REQUIRED NOW: you found a wolf" in provider.prompts[0]["instructions"]
+    assert "Player10 is a wolf" in provider.prompts[0]["instructions"]
+    provider2 = ScriptedProvider(reveal)
+    agent2 = h.LLMAgent(provider2, log=lambda *_: None)
+    assert agent2.choose_message(st, Ctx(seat=2)).content == reveal["message"]
+
+
+def test_seer_votes_for_the_wolf_it_found():
+    provider = ScriptedProvider({"action_id": "10", "reasoning_summary": "x"})
+    agent = h.LLMAgent(provider, log=lambda *_: None)
+    legal = [(i, f"Vote to eliminate Player{i}") for i in range(N) if i != 2] + [(N, "Abstain")]
+    agent.choose_action(make_state(me=2, observation=SEER_FOUND_WOLF, legal=legal, day=3), Ctx(seat=2))
+    assert {a["action_id"] for a in provider.prompts[0]["legal_actions"]} == {"10"}
+
+
+def test_villager_is_told_to_call_out_a_wolf_slip():
+    msgs = [(10, [], "I vote for Player5 because eliminating a non-wolf improves our position.")]
+    provider = ScriptedProvider({"decision": "end", "message": "", "recipient": None})
+    agent = h.LLMAgent(provider, log=lambda *_: None)
+    st = make_state(me=0, observation="Your role: VILLAGER", legal=[], day=1, messages=msgs)
+    st.phase = "messaging"
+    agent.choose_message(st, Ctx(seat=0))
+    assert "WOLF SLIP: Player10" in provider.prompts[0]["instructions"]
