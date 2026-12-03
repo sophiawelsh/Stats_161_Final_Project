@@ -130,22 +130,48 @@ class PokemonShortlist:
             s=(slot.get('active') or {}).get('species'); pick=payload.get(f"slot_{slot.get('slot',i)}") or {}
             if s: self.last_move[s]=pick.get('move_id') if pick.get('type')=='move' else None
 
+    @staticmethod
+    def _acting_chance(me, obs):
+        """Chance our Pokémon acts at all this turn: confusion (hits itself 1/3 of the time) and
+        paralysis (fully paralysed 1/4). In a test loss a confused Tornadus's move was still counted
+        as an 80% KO, which put a resisted chip attack at #1 on two turns."""
+        chance, why = 1.0, []
+        if str(me.get('status','')).lower() in ('par','paralysis'):
+            chance *= .75; why.append('paralysed (acts 75%)')
+        name = ''.join(ch for ch in str(me.get('species') or me.get('name') or '').lower() if ch.isalnum())
+        log = obs.get('protocol_log')
+        lines = log if isinstance(log, list) else str(log or '').splitlines()
+        confused = False
+        for line in lines:
+            low = str(line).lower(); flat = ''.join(ch for ch in low if ch.isalnum() or ch == '|')
+            if name and name in flat:
+                if '|-start|' in low and 'confusion' in low: confused = True
+                elif ('|-end|' in low and 'confusion' in low) or low.startswith('|switch|') or low.startswith('|faint|'): confused = False
+        if confused:
+            chance *= .67; why.append('confused (acts ~67%)')
+        return chance, why
+
     def _candidates(self,slot,obs,index,foes):
         n=slot.get('slot',index); me=slot.get('active') or {}; species=me.get('species')
         available=obs.get('available_moves') or []
         moves={m.get('id'):m for m in (available[n] or []) if isinstance(m,dict)} if isinstance(available,list) and 0<=n<len(available) else {}
+        acts, why = self._acting_chance(me, obs)
         result=[]
         for i,o in enumerate(slot.get('options') or []):
             mid=o.get('move_id'); kind=o.get('type'); info={**moves.get(mid,{}),**o}
             targets=o.get('targets') or [None]
             for t in targets:
-                c={'option':i,'target':t,'kind':kind,'move':mid,'species':o.get('species'),'actor':me,'info':info,'hits':{},'accuracy':accuracy_fraction(info.get('accuracy')),'utility':0.,'notes':[]}
+                c={'option':i,'target':t,'kind':kind,'move':mid,'species':o.get('species'),'actor':me,'info':info,'hits':{},'accuracy':accuracy_fraction(info.get('accuracy'))*(acts if kind=='move' else 1.),'utility':0.,'notes':list(why) if kind=='move' else []}
                 if kind=='move':
                     cls=str(info.get('target','')).upper().replace('-','_'); spread=cls in SPREAD_TARGETS
                     c['ally_hit']=cls in HITS_ALLY_TOO
+                    c['spread']=spread
                     if (info.get('base_power') or 0)>0 and str(info.get('category','')).upper()!='STATUS':
                         for k,f in foes.items():
-                            if spread or k==t: c['hits'][k]=damage(info,me,f,spread and len(foes)>1)
+                            if spread or k==t:
+                                c['hits'][k]=damage(info,me,f,spread and len(foes)>1)
+                                mult=effectiveness(info.get('move_type'),f.get('types'))
+                                if 0<mult<1: c['notes'].append(f"resisted by {f.get('species')} (x{mult:g})")
                         if isinstance(t,int) and t<0 and mid not in ALLY_FRIENDLY_DAMAGING: c['utility']-=100
                     else: c['utility']+=3
                     if mid in FIRST_TURN_ONLY and self.turns_on_field.get(species,0)>0:
@@ -196,6 +222,13 @@ class PokemonShortlist:
                 early+=prob*(before>=h*1.05)
             score+=expected+45*chance+12*early; ko+=chance
             if chance>.01: notes.append(f"{f.get('species')}: estimated KO opportunity {chance:.0%} (hit/miss model only)")
+        for c in pair:
+            # Life Orb: each damaging hit costs the user 10% of its max HP (a test-game Thundurus at 5%
+            # knocked itself out this way).
+            if c['hits'] and str(c['actor'].get('item','')).lower().replace(' ','') == 'lifeorb':
+                score -= 10
+                if hp(c['actor']) <= 10:
+                    score -= 40; notes.append(f"{c['actor'].get('species')}: Life Orb recoil would likely knock it out")
         for i,c in enumerate(pair):
             if not c.get('ally_hit') or len(pair)!=2: continue
             partner=pair[1-i]; defender=partner.get('replacement') or partner['actor']
@@ -223,12 +256,40 @@ class PokemonShortlist:
             picks={f"slot_{s.get('slot',i)}":{'option':c['option'],'target':c['target']} for i,(s,c) in enumerate(zip(slots,pair))}
             ranked.append((score,picks,notes,ko))
         ranked.sort(key=lambda x:x[0],reverse=True)
-        choice.prompt['joint_rankings']=[{'score':s,'choices':p,'notes':n,'estimated_KOs':k} for s,p,n,k in ranked[:8]]
+
+        def describe(picks):
+            # A readable line per plan, so the model need not translate option/target numbers itself.
+            parts=[]
+            for i,s in enumerate(slots):
+                pick=picks.get(f"slot_{s.get('slot',i)}") or {}; opts=s.get('options') or []
+                o=opts[pick['option']] if isinstance(pick.get('option'),int) and pick['option']<len(opts) else {}
+                who=(s.get('active') or {}).get('species','?'); t=pick.get('target')
+                if o.get('type')=='switch': parts.append(f"{who} switches to {o.get('species')}"); continue
+                if o.get('type')=='pass': parts.append(f"{who} passes"); continue
+                tgt=(f"-> OPPONENT {foes[t].get('species')}" if isinstance(t,int) and t>0 and t in foes else
+                     "-> YOUR OWN SIDE" if isinstance(t,int) and t<0 else "(no target / spread)")
+                parts.append(f"{who} {o.get('move_id')} {tgt}")
+            return " + ".join(parts)
+
+        choice.prompt['joint_rankings']=[{'plan':i+1,'plays':describe(p),'score':s,'choices':p,'notes':n,'estimated_KOs':k}
+                                         for i,(s,p,n,k) in enumerate(ranked[:8])]
         choice.prompt['target_assessments']={f"slot_{s.get('slot',i)}":[{'option':c['option'],'target':c['target'],'move':c['move'],'damage_pct':{t:round(d,1) for t,d in c['hits'].items()},'accuracy':c['accuracy'],'notes':c['notes']} for c in candidates[i]] for i,s in enumerate(slots)}
-        choice.prompt['instructions']=str(choice.prompt.get('instructions',''))+' Joint rankings are advisory, not win probabilities. All original legal options remain available. Check field effects, abilities, speed order, Protect, switch-ins and uncertain damage. Use the exact original option indices and targets. Prefer a robust winning joint plan over the highest raw score.'
+        choice.prompt['instructions']=str(choice.prompt.get('instructions',''))+' Joint rankings are advisory, not win probabilities. All original legal options remain available. Check field effects, abilities, speed order, Protect, switch-ins and uncertain damage. Use the exact original option indices and targets. Prefer a robust winning joint plan over the highest raw score. To play a ranked plan exactly, set "plan" to its number (1-8); slot_0 and slot_1 are then ignored. Otherwise set plan to null and fill both slots yourself. Hand-typed targets caused wrong targets in test games, so prefer "plan" when you agree with one.'
+        # "plan": pick a joint_rankings entry by number instead of retyping option/target numbers.
+        choice.schema=copy.deepcopy(choice.schema)
+        choice.schema['properties']['plan']={'type':['integer','null']}
+        choice.schema['required']=list(choice.schema['required'])+['plan']
         build,fallback=choice.build,choice.fallback
+        damaging={(i,j) for i,s in enumerate(slots) for j,o in enumerate(s.get('options') or [])
+                  if o.get('type')=='move' and (o.get('base_power') or 0)>0 and str(o.get('category','')).upper()!='STATUS'
+                  and o.get('move_id') not in ALLY_FRIENDLY_DAMAGING}
         def build_and_record(answer):
             answer=dict(answer)
+            plan=answer.get('plan')
+            if isinstance(plan,int) and not isinstance(plan,bool):
+                if not 1<=plan<=min(8,len(ranked)):
+                    raise InvalidChoice(f"plan must be null or a joint_rankings number 1-{min(8,len(ranked))}, got {plan}")
+                answer={**answer,**ranked[plan-1][1]}
             for i,s in enumerate(slots):
                 key=f"slot_{s.get('slot',i)}"; pick=answer.get(key)
                 if not isinstance(pick,dict): continue
@@ -236,6 +297,12 @@ class PokemonShortlist:
                 if isinstance(idx,int) and not isinstance(idx,bool) and 0<=idx<len(opts):
                     ts=opts[idx].get('targets') or []
                     if len(ts)==1: answer[key]={**pick,'target':ts[0]}
+            for i,s in enumerate(slots):
+                pick=answer.get(f"slot_{s.get('slot',i)}")
+                if isinstance(pick,dict) and (i,pick.get('option')) in damaging and isinstance(pick.get('target'),int) and pick['target']<0:
+                    # Attacking our own side is never intended: in test games it knocked out our own Landorus.
+                    raise InvalidChoice(f"slot_{s.get('slot',i)}: that attack is aimed at YOUR OWN side (target {pick['target']}). "
+                                        "Aim it at an OPPONENT (1 or 2), or set plan to a joint_rankings number")
             payload=build(answer); self.record(payload,slots); return payload
         def best_fallback():
             for _,picks,_,_ in ranked:

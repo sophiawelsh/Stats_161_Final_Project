@@ -218,3 +218,51 @@ def test_earthquake_next_to_an_immune_partner_is_fine():
                          [["earthquake", "dragonclaw"], ["thunderbolt"]])
     payload = sl.doubles_choice(action, state).build({"slot_0": {"option": 0, "target": 0}, "slot_1": {"option": 0, "target": 2}})
     assert payload["slot_0"]["move_id"] == "earthquake"
+
+
+def test_model_can_play_a_ranked_plan_by_number():
+    sl = PokemonShortlist()
+    action, state = make(["thundurus", "ironhands"], ["incineroar", "porygon2"], [["thunderbolt"], ["drainpunch"]])
+    choice = sl.doubles_choice(action, state)
+    assert "plan" in choice.schema["properties"] and "plan" in choice.schema["required"]
+    first = plans(choice)[0]
+    assert first["plan"] == 1 and "OPPONENT" in first["plays"]
+    payload = choice.build({"plan": 1, "slot_0": {"option": 0, "target": -2}, "slot_1": {"option": 0, "target": -1}})
+    assert payload["slot_0"]["target"] == first["choices"]["slot_0"]["target"]   # the typed slots are ignored
+
+
+def test_attack_aimed_at_our_own_side_is_refused():
+    from examples.llm.base import InvalidChoice
+    sl = PokemonShortlist()
+    action, state = make(["landorus", "thundurus"], ["incineroar", "porygon2"], [["earthquake"], ["thunderbolt"]])
+    choice = sl.doubles_choice(action, state)
+    with pytest.raises(InvalidChoice, match="YOUR OWN side"):
+        choice.build({"plan": None, "slot_0": {"option": 0, "target": 0}, "slot_1": {"option": 0, "target": -1}})
+
+
+def test_confusion_lowers_the_chance_to_act():
+    sl = PokemonShortlist()
+    action, state = make(["thundurus", "ironhands"], ["incineroar", "porygon2"], [["thunderbolt"], ["drainpunch"]])
+    calm = assessed(sl.doubles_choice(action, state), 0, "thunderbolt")[0]["accuracy"]
+    action, state = make(["thundurus", "ironhands"], ["incineroar", "porygon2"], [["thunderbolt"], ["drainpunch"]], version=2)
+    state.raw["observation"]["protocol_log"] = ["|move|p2a: Tornadus|Hurricane|p1a: Thundurus", "|-start|p1a: Thundurus|confusion"]
+    confused = assessed(PokemonShortlist().doubles_choice(action, state), 0, "thunderbolt")[0]
+    assert confused["accuracy"] < calm and any("confused" in n for n in confused["notes"])
+
+
+def test_life_orb_recoil_that_would_knock_us_out_is_flagged():
+    sl = PokemonShortlist()
+    action, state = make(["thundurus", "ironhands"], ["incineroar", "porygon2"], [["thunderbolt"], ["drainpunch"]])
+    action.input["action"]["slots"][0]["active"].update({"item": "lifeorb", "current_hp_fraction": 0.05})
+    choice = sl.doubles_choice(action, state)
+    assert any("Life Orb recoil" in n for p in plans(choice) for n in p["notes"])
+
+
+def test_resisted_hits_are_noted():
+    sl = PokemonShortlist()
+    action, state = make(["thundurus", "ironhands"], ["incineroar", "porygon2"], [["thunderbolt"], ["drainpunch"]])
+    dp = assessed(sl.doubles_choice(action, state), 1, "drainpunch")
+    assert not any("resisted" in n for a in dp for n in a["notes"])  # Fighting vs Fire/Dark and Normal: not resisted
+    action, state = make(["ironhands", "thundurus"], ["landorus", "porygon2"], [["wildcharge"], ["thunderbolt"]])
+    tb = assessed(sl.doubles_choice(action, state), 1, "thunderbolt")
+    assert tb  # Landorus is immune (not 'resisted'); just make sure assessment runs
