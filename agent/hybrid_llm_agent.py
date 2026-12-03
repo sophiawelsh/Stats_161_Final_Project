@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 from pathlib import Path
+from agent.pokemon_scouting import draft_guidance, preview_guidance
 from agent.pokemon_shortlist import PokemonShortlist
 from agent.werewolf_inference import _ACCUSE, _DEFEND, _TARGETED_ACCUSE, WerewolfInference
 
@@ -179,6 +180,8 @@ class LLMAgent:
         if (context.game_type or "") == "werewolf":
             return self._werewolf_action(state, context)
         choice = self._action_choice(state)
+        if (context.game_type or "").startswith("pokemon"):
+            _add_pokemon_scouting(choice, state)
         value, answer = self._ask(choice, state, context, counter="decision_calls")
         if value is None:
             self._log(f"[llm] {choice.kind}: FALLBACK to a default legal action (no valid model answer in time)")
@@ -532,6 +535,33 @@ class LLMAgent:
             if day is not None:
                 entry["day"] = day
             self._transcript.append(entry)
+
+
+def _add_pokemon_scouting(choice: Choice, state: GameState) -> None:
+    """Draft and Team Preview: add what scouting 38 games of another tournament showed."""
+    obs = state.raw.get("observation") if isinstance(state.raw.get("observation"), dict) else {}
+    if state.phase == "draft":
+        choice.prompt["scouting"] = draft_guidance(obs)
+        choice.prompt["instructions"] = (
+            "Draft pick. scouting.available_cards_by_scouted_win_rate ranks the cards still available by how "
+            "often they won in 38 scouted games (small sample: a guide, not a rule). Archaludon (94% when "
+            "brought) and Flutter Mane (80%) were the strongest: take one early when available, which also "
+            "denies it to the opponent. Prefer tier A cards that fit your team; avoid tier C (e.g. Wo-Chien, "
+            "Thundurus, Rillaboom) unless they fill a specific gap. Keep type coverage, including a Ground or "
+            "Fighting attacker (Archaludon is Steel/Dragon and takes double damage from both)."
+        )
+    elif choice.kind == "select_lineup":
+        scout = preview_guidance(obs)
+        choice.prompt["scouting"] = scout
+        extra = " Use scouting: bring Pokémon that hit the opponent's Pokémon super-effectively (super_effective_answers)."
+        if scout["opponent_top_threats"]:
+            names = ", ".join(scout["opponent_top_threats"])
+            extra += (f" The opponent has {names}, the best performer(s) in scouting: bring at least one Pokémon "
+                      f"listed under super_effective_answers for {names}.")
+        if scout["no_super_effective_answer_to"]:
+            extra += (f" You have no super-effective move against {', '.join(scout['no_super_effective_answer_to'])}:"
+                      " bring your strongest neutral attackers for them.")
+        choice.prompt["instructions"] = f"{choice.prompt.get('instructions') or ''}{extra}"
 
 
 def _action_seat(action: LegalAction) -> int | None:
